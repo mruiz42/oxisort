@@ -173,3 +173,41 @@ fn copy_run_has_no_verification_line() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(!stderr(&o).contains("verification:"), "{}", stderr(&o));
 }
+
+/// Review m1: a temp left in the duplicates folder is listed too.
+#[test]
+fn leftover_in_the_duplicates_folder_is_reported() {
+    let env = Env::new();
+    env.add("dto.jpg", "dto.jpg");
+    let left = env.output.join("duplicates/sub/.oxisort-tmp-9-0-0");
+    fs::create_dir_all(left.parent().unwrap()).unwrap();
+    fs::write(&left, b"partial").unwrap();
+    let o = env.run(&[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(&left.display().to_string()),
+        "{}",
+        stderr(&o)
+    );
+    assert_eq!(fs::read(&left).unwrap(), b"partial");
+}
+
+/// Review m4: a --journal inside INPUT is refused (a later run would sort
+/// it), except under a .oxisort folder.
+#[test]
+fn journal_inside_input_is_refused() {
+    let env = Env::new();
+    env.add("dto.jpg", "dto.jpg");
+    let inside = env.input.join("run.jsonl");
+    let o = env.run(&["--journal", inside.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("inside the input folder"),
+        "{}",
+        stderr(&o)
+    );
+    let reserved = env.input.join(".oxisort/run.jsonl");
+    let o = env.run(&["--journal", reserved.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(reserved.exists());
+}

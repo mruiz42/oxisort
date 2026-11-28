@@ -369,6 +369,7 @@ impl Args {
         };
         let input = canonical_input(raw_in)?;
         let output = resolve_output(raw_out)?;
+        check_journal_outside_input(&journal, &input)?;
         check_not_same_folder(&input, &output, mode)?;
         if mode == Mode::HardLink {
             let in_dev = dev_of(&input)?;
@@ -491,6 +492,27 @@ fn dup_dir_name(raw: &str) -> Result<String, UsageError> {
         )));
     }
     Ok(raw.to_owned())
+}
+
+/// A `--journal FILE` inside INPUT would be sorted (or moved away) by the
+/// next run, losing the undo record, unless it sits in a `.oxisort` folder,
+/// which is never scanned (review m4).
+fn check_journal_outside_input(journal: &JournalTarget, input: &Path) -> Result<(), UsageError> {
+    let JournalTarget::File(p) = journal else {
+        return Ok(());
+    };
+    let resolved = resolve_output(p)?;
+    let reserved = resolved
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(RESERVED_DIR));
+    if resolved.starts_with(input) && !reserved {
+        return Err(usage(format!(
+            "--journal {} is inside the input folder, where a later run would sort it \
+             (put it outside INPUT, or under a {RESERVED_DIR} folder)",
+            p.display()
+        )));
+    }
+    Ok(())
 }
 
 /// `OUTPUT/.oxisort` holds the run journals, so no file may be placed

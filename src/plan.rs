@@ -317,6 +317,11 @@ pub fn build(
         }))
         .collect();
     let hashes = dedupe::hash_contents(&members, &pools.io, stop);
+    // Same condition as the OUT walk: only a run with work reports them.
+    let mut out_leftovers = out.leftovers().to_vec();
+    if !cands.is_empty() {
+        out_leftovers.extend(OutIndex::dup_dir_leftovers(&cfg.duplicates.dir));
+    }
 
     let mut actions = resolve(staged, &index, &out, &hashes, cfg.duplicates.policy);
     if cfg.duplicates.policy == DupPolicy::File {
@@ -330,7 +335,7 @@ pub fn build(
     Plan {
         actions,
         rmdirs,
-        out_leftovers: out.leftovers().to_vec(),
+        out_leftovers,
     }
 }
 

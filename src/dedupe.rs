@@ -133,6 +133,20 @@ impl OutIndex {
         index
     }
 
+    /// Temp files left in the duplicates folder by an interrupted run. The
+    /// OUT walk skips that folder (its files are never keepers), so it is
+    /// listed separately, names only (review m1).
+    pub fn dup_dir_leftovers(dir: &Path) -> Vec<PathBuf> {
+        WalkDir::new(dir)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file() && is_temp_leftover(e.file_name()))
+            .map(walkdir::DirEntry::into_path)
+            .collect()
+    }
+
     /// Adds a regular file with no known mtime (tests).
     pub fn insert_file(&mut self, path: impl Into<PathBuf>, size: u64, dev_ino: DevIno) {
         self.files.push(OutFile {

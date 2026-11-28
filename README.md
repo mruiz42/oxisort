@@ -190,23 +190,29 @@ summary (`journal: …`). `oxisort --undo JOURNAL` reverses that run:
 - moved files go back to where they came from (missing source folders are
   recreated); copies, hard links and symlinks are removed;
 - folders `--rmdirs` removed are recreated, and folders the run created are
-  removed once empty;
+  removed once empty (OUTPUT itself stays when the journals are in it, in
+  `OUTPUT/.oxisort`);
 - `-n` shows what undo would do and changes nothing.
 
 Undo never forces anything. A file that changed since the run (its size,
 modification time or inode differ, or a symlink points elsewhere), or whose
 original path is taken again, is left alone and reported (exit 1). A copy or
-hard link whose source is gone is kept, since it may be the only copy left.
+hard link whose source is gone or changed is kept, since it may be the only
+copy left: a hard link must still share its source's inode, and a copy must
+have the same size and contents (blake3; the modification time with
+`--no-verify`). A remounted drive is fine: the device number isn't compared.
 Running undo twice is safe: what is already back counts as `already undone`.
 Undo writes its own journal (`…-undo.jsonl`), so an undo can be undone too.
-Undo refuses a journal that names any path outside the run's INPUT and
-OUTPUT, or that is corrupt (exit 2, nothing touched).
+Undo refuses a journal that is corrupt, or that names any path outside the
+INPUT and OUTPUT recorded in its header (exit 2, nothing touched).
 
 What can't be undone: duplicates deleted by `--delete-duplicates` and junk
 files (`.DS_Store` …) deleted by `--rmdirs`. Undo lists them and still exits
 0, since the run announced them.
 
 Limits:
+- `--journal FILE` can't be inside INPUT (a later run would sort it) unless
+  it is under a `.oxisort` folder.
 - Records are written as each file is done. A run killed with `kill -9` or a
   second Ctrl-C can miss the last few operations in flight (up to
   `--io-jobs`); undo warns that the journal ends early, and those files stay
