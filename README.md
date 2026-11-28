@@ -15,7 +15,8 @@ Inspired by [phockup](https://github.com/ivandokov/phockup).
 > [!WARNING]
 > **oxisort is beta software.** It moves, renames, links and can delete files.
 > **Always keep a backup of your photos before running it**, and try a dry run
-> (`-n`) first. It is provided as is, with no warranty, and the authors accept
+> (`-n`) first; a run can be reversed with `--undo`, but deleted duplicates
+> and junk files can't come back. It is provided as is, with no warranty, and the authors accept
 > no responsibility for lost, damaged or misplaced files. See
 > [Disclaimer](#disclaimer).
 
@@ -53,6 +54,41 @@ Supported for metadata: JPEG, HEIC/HEIF, AVIF, PNG, WebP, TIFF and TIFF-based
 RAW (ARW, NEF, CR2, DNG, PEF, ORF, RW2, …), CR3, RAF, MOV/MP4/M4V/3GP,
 MKV/WebM. Real Sony ARW files were only tested via
 TIFF-structured samples; a parse failure always falls back, never crashes.
+
+## Install
+
+**Release binaries** (GitHub
+[releases](https://github.com/mruiz42/oxisort/releases)): one tarball per
+platform, each with a `.sha256` file.
+
+| Platform | Tarball |
+|---|---|
+| macOS, Apple silicon | `oxisort-v0.2.0-beta.1-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `oxisort-v0.2.0-beta.1-x86_64-apple-darwin.tar.gz` |
+| Linux x86_64 (any distribution, static) | `oxisort-v0.2.0-beta.1-x86_64-unknown-linux-musl.tar.gz` |
+| Linux aarch64 (any distribution, static) | `oxisort-v0.2.0-beta.1-aarch64-unknown-linux-musl.tar.gz` |
+
+```
+shasum -a 256 -c oxisort-v0.2.0-beta.1-<target>.tar.gz.sha256
+tar xzf oxisort-v0.2.0-beta.1-<target>.tar.gz
+./oxisort-v0.2.0-beta.1-<target>/oxisort --version
+```
+
+The Linux binaries are statically linked (musl), so they run on old
+distributions and on Alpine.
+
+**macOS Gatekeeper:** the binary is not notarized, so a browser download is
+quarantined and macOS refuses to open it. Clear the flag once:
+
+```
+xattr -d com.apple.quarantine ./oxisort
+```
+
+**From crates.io** (needs Rust 1.85 or newer):
+
+```
+cargo install oxisort --version 0.2.0-beta.1
+```
 
 ## Options
 
@@ -93,9 +129,13 @@ Ctrl-C exits at once).
 
 ### Spinning disks, SD cards and USB sticks
 
-`--io-jobs 4` suits SSDs. **Use `--io-jobs 1` when the source or destination
-is a hard disk or an SD card/USB stick**: concurrent transfers turn their
-sequential reads into seeks.
+`--io-jobs 4` suits SSDs. **Use `--io-jobs 1` when reading from a hard disk
+or an SD card/USB stick**: concurrent transfers turn their sequential reads
+into seeks. Writing is different: a move to another volume fsyncs every
+file, and more jobs hide that latency. On a btrfs hard disk, `--move` onto
+the disk ran at 45 MB/s with `--io-jobs 1`, 68 MB/s with 4 and 79 MB/s with
+8, so keep the default (or raise it) when only the destination is a hard
+disk.
 
 ## Duplicates
 
@@ -226,17 +266,18 @@ Limits:
   input) and the `--log` file are excluded. INPUT may equal OUTPUT only with
   `-m` (organize in place); copy, link and symlink modes refuse it (exit 2),
   however the same folder is spelled.
-- Copies close their destination explicitly and fail (removing the partial
-  file) if `close` reports an error, which is where network filesystems
-  (SMB/NFS) surface delayed write errors.
-- Known limits: a crash or power cut mid-copy can leave a truncated file under
-  its final name, because copies write straight to the final name to keep
-  no-clobber atomic (accepted risk R2). The source is kept (in move mode it
-  is deleted only after a verified copy). A re-run gives the real file a `-2`
-  name and leaves the truncated one in place; delete it by hand. An Apple
-  video date stored with offset exactly `+00:00` is indistinguishable from a
-  UTC `mvhd` date and gets converted with the zone. Hostile files can make the
-  metadata parser allocate up to 1 GiB per thread.
+- Copies close their temp file explicitly and fail (removing it) if `close`
+  reports an error, which is where network filesystems (SMB/NFS) surface
+  delayed write errors.
+- Every run that changes something can be reversed with `--undo` (see
+  [Undo](#undo)).
+- Known limits: without `--durable`, a power cut can lose files the run
+  already reported as done (and the journal's last records); a crash or
+  `kill -9` can't, apart from leaving `.oxisort-tmp-*` files to delete by
+  hand. An Apple video date stored with offset exactly `+00:00` is
+  indistinguishable from a UTC `mvhd` date and gets converted with the zone.
+  Hostile files can make the metadata parser allocate up to 1 GiB per
+  thread.
 
 ## Development
 
@@ -247,8 +288,10 @@ scripts/gen-fixtures.sh                      # regenerate tests/fixtures (exifto
 scripts/gen-bench.sh /tmp/set 1200           # synthetic benchmark library
 ```
 
-Platforms: macOS is the verified target. The Linux code paths are written but
-not yet run in CI; Windows doesn't build yet.
+Platforms: macOS and Linux. CI tests macOS, Linux (glibc and static musl)
+and the minimum supported Rust (1.85); release binaries are built and tested
+for macOS (Apple silicon, Intel) and static Linux (x86_64, aarch64).
+Windows doesn't build yet.
 
 ## Disclaimer
 
