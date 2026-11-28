@@ -216,6 +216,36 @@ fn copy_without_its_source_is_kept() {
     assert_eq!(env.out_tree(), ["2017/01/02/20170102-030405123.jpg"]);
 }
 
+/// Review M2: a new file at the source path (a recycled camera name, a
+/// re-import) doesn't make the run's copy or link redundant: kept.
+#[test]
+fn copy_or_link_whose_source_was_replaced_is_kept() {
+    for (args, verify) in [(&[][..], &[][..]), (&[], &["--no-verify"]), (&["-l"], &[])] {
+        let env = Env::new();
+        let src = env.add("notes.txt", "DSC0001.txt");
+        let o = env.run(args);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let original = fs::read(&src).unwrap();
+        // Replaced by a different file of the same size and name.
+        fs::remove_file(&src).unwrap();
+        let mut other = original.clone();
+        other[0] ^= 0xff;
+        fs::write(&src, &other).unwrap();
+        let u = undo(&journal_in(&env.output), verify);
+        assert_eq!(
+            u.status.code(),
+            Some(1),
+            "{args:?} {verify:?}: {}",
+            stderr(&u)
+        );
+        assert!(stderr(&u).contains("only copy"), "{}", stderr(&u));
+        assert_eq!(
+            fs::read(env.output.join("unknown/DSC0001.txt")).unwrap(),
+            original
+        );
+    }
+}
+
 #[test]
 fn dry_run_undo_changes_nothing_and_writes_no_journal() {
     let env = Env::new();

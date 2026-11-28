@@ -12,13 +12,17 @@
 //! link target) no longer matches the journal was changed since the run,
 //! so it is left alone and reported as an error. A file already back in
 //! place counts as "already undone", so undo can safely run again after an
-//! interruption. Every path must lie under the run's INPUT or OUTPUT, so an
-//! edited journal can't make undo touch anything else. Undo writes its own
-//! journal, so it can itself be undone.
+//! interruption. Every path must lie under the INPUT or OUTPUT recorded in
+//! the journal's header (which can't be `/`), so an edited record can't
+//! point undo elsewhere; an edited header can widen that, but every removal
+//! and move-back is still gated by the recorded fingerprint. A copy or hard
+//! link is removed only while its source provably still holds the same
+//! content. Undo writes its own journal, so it can itself be undone.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
@@ -198,9 +202,11 @@ pub fn run(cfg: &UndoConfig, stop: &Stop) -> Result<UndoSummary, UndoError> {
 fn check_contained(j: &Journal) -> Result<(), UndoError> {
     let roots = [&j.header.input.0, &j.header.output.0];
     for root in roots {
-        if !clean_absolute(root) {
+        // `/` would make every path "contained" (review m2).
+        let named = root.components().any(|c| matches!(c, Component::Normal(_)));
+        if !clean_absolute(root) || !named {
             return Err(UndoError::Usage(format!(
-                "journal header: {} is not a clean absolute path",
+                "journal header: {} is not a usable input or output folder",
                 root.display()
             )));
         }
@@ -409,9 +415,9 @@ impl Undo<'_> {
                 dst.display()
             ));
         }
-        if f.op != Op::Symlink && !exists(src) {
+        if let Some(why) = self.source_differs(f) {
             return self.error(format!(
-                "{}: its source {} is gone, so this may be the only copy; left in place",
+                "{}: its source {} {why}, so this may be the only copy; left in place",
                 dst.display(),
                 src.display()
             ));
@@ -432,6 +438,40 @@ impl Undo<'_> {
                 self.sum.removed += 1;
             }
             Err(e) => self.error(format!("{}: remove: {e}", dst.display())),
+        }
+    }
+
+    /// Why the source of a copy or hard link no longer proves the run's file
+    /// is redundant (review M2: a recycled camera file name, a re-import),
+    /// or `None` when it does. A symlink holds no data, so it never matters.
+    fn source_differs(&self, f: &FileRec) -> Option<&'static str> {
+        let (dst, src) = (&f.dst.0, &f.src.0);
+        let Ok(m) = fs::symlink_metadata(src) else {
+            return (f.op != Op::Symlink).then_some("is gone");
+        };
+        match f.op {
+            Op::Symlink | Op::Move => None,
+            // The same inode: removing one name loses nothing.
+            Op::Link => (fsops::dev_ino(src).ok() != fsops::dev_ino(dst).ok())
+                .then_some("is a different file now"),
+            Op::Copy => {
+                if !m.is_file() || m.len() != f.fp.size {
+                    return Some("changed");
+                }
+                if self.opts.verify {
+                    // Same bytes: the strong check, and it holds where the
+                    // copy's mtime was rounded (exFAT).
+                    let same = matches!(
+                        (fsops::hash_with_buf(src), fsops::hash_with_buf(dst)),
+                        (Ok(a), Ok(b)) if a == b
+                    );
+                    (!same).then_some("changed (blake3 differs)")
+                } else {
+                    // --no-verify: copies keep the source's mtime.
+                    let mtime = (m.mtime(), u32::try_from(m.mtime_nsec()).unwrap_or(0));
+                    (mtime != f.fp.mtime).then_some("changed (modification time differs)")
+                }
+            }
         }
     }
 
@@ -570,6 +610,14 @@ mod tests {
             path: JPath(p.into()),
         };
         assert!(check_contained(&journal_with(vec![mk("/out/2017"), mk("/in/a")])).is_ok());
+        let mut rooted = journal_with(vec![]);
+        rooted.header.input = JPath("/".into());
+        assert!(
+            check_contained(&rooted)
+                .unwrap_err()
+                .to_string()
+                .contains("usable")
+        );
         for bad in ["/etc", "/out/../etc", "relative", "/inx/a"] {
             let err = check_contained(&journal_with(vec![mk(bad)])).unwrap_err();
             assert!(err.to_string().contains("outside"), "{bad}: {err}");

@@ -127,16 +127,25 @@ impl Fingerprint {
 
     /// True if `path` still is what this fingerprint describes: the same
     /// link target for a symlink, else the same size, mtime and inode.
+    ///
+    /// `dev` is recorded but not compared: macOS (and Linux, for USB
+    /// devices) can give a volume a new device number each time it is
+    /// mounted, so an external drive unplugged after the run would make
+    /// every file look changed. A false match needs the same inode number,
+    /// size and nanosecond mtime, which is negligible.
     pub fn matches(&self, path: &Path) -> bool {
         let Ok(now) = Fingerprint::of(path) else {
             return false;
         };
+        self.same_as(&now)
+    }
+
+    fn same_as(&self, now: &Fingerprint) -> bool {
         match &self.target {
             Some(t) => now.target.as_ref() == Some(t),
             None => {
                 now.target.is_none()
-                    && (now.size, now.mtime, now.dev, now.ino)
-                        == (self.size, self.mtime, self.dev, self.ino)
+                    && (now.size, now.mtime, now.ino) == (self.size, self.mtime, self.ino)
             }
         }
     }
@@ -723,5 +732,18 @@ mod tests {
         std::os::unix::fs::symlink("/elsewhere", &l).unwrap();
         assert!(!fp.matches(&l));
         assert!(!fp.matches(&d.path().join("missing")));
+    }
+
+    /// Review M3: a remount (new device number) is not a change.
+    #[test]
+    fn fingerprint_ignores_the_device_number() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        fs::write(&f, b"abc").unwrap();
+        let mut fp = Fingerprint::of(&f).unwrap();
+        fp.dev = fp.dev.wrapping_add(4);
+        assert!(fp.matches(&f));
+        fp.ino = fp.ino.wrapping_add(1);
+        assert!(!fp.matches(&f), "the inode still counts");
     }
 }
