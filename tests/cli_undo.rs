@@ -246,6 +246,39 @@ fn copy_or_link_whose_source_was_replaced_is_kept() {
     }
 }
 
+/// Review n2: a Finder-locked copy (the lock follows the source) is
+/// unlocked and removed once proven redundant; the source keeps its lock.
+#[cfg(target_os = "macos")]
+#[test]
+fn locked_copy_is_removed_by_undo() {
+    use std::os::macos::fs::MetadataExt;
+    let chflags = |flag: &str, p: &Path| {
+        let ok = std::process::Command::new("chflags")
+            .arg(flag)
+            .arg(p)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    };
+    let env = Env::new();
+    let src = env.add("notes.txt", "a.txt");
+    chflags("uchg", &src);
+    let o = env.run(&[]);
+    let dst = env.output.join("unknown/a.txt");
+    let u = undo(&journal_in(&env.output), &[]);
+    let src_locked = fs::metadata(&src).unwrap().st_flags() & libc::UF_IMMUTABLE != 0;
+    // Unlock everything first, so the tempdir can be removed whatever fails.
+    chflags("nouchg", &src);
+    if dst.exists() {
+        chflags("nouchg", &dst);
+    }
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(u.status.code(), Some(0), "{}", stderr(&u));
+    assert!(!dst.exists(), "the locked copy is removed");
+    assert!(src_locked, "the source keeps its lock");
+}
+
 #[test]
 fn dry_run_undo_changes_nothing_and_writes_no_journal() {
     let env = Env::new();

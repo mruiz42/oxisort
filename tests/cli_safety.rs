@@ -206,6 +206,12 @@ fn journal_inside_input_is_refused() {
         "{}",
         stderr(&o)
     );
+    // Review n1: the scan skips only the exact name, and only folders.
+    for bad in [".OXISORT/run.jsonl", ".oxisort"] {
+        let p = env.input.join(bad);
+        let o = env.run(&["--journal", p.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(2), "{bad}: {}", stderr(&o));
+    }
     let reserved = env.input.join(".oxisort/run.jsonl");
     let o = env.run(&["--journal", reserved.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));

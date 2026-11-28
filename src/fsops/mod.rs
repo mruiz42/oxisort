@@ -371,6 +371,15 @@ fn place(temp: &Path, dst: &Path, force_unchecked: bool) -> Result<bool, FsError
     }
 }
 
+/// Clears the lock flags (macOS `uchg`, `uappnd` and their system
+/// variants) on `path`, so it can be removed. No-op on Linux.
+///
+/// # Errors
+/// The `lstat` or `chflags` error (system flags need root).
+pub fn clear_lock_flags(path: &Path) -> io::Result<()> {
+    sys::clear_lock_flags(path)
+}
+
 /// Removes a file we created ourselves after a failure. Best effort: the
 /// original error is what gets reported.
 fn remove_partial(path: &Path) {

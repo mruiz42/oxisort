@@ -495,17 +495,23 @@ fn dup_dir_name(raw: &str) -> Result<String, UsageError> {
 }
 
 /// A `--journal FILE` inside INPUT would be sorted (or moved away) by the
-/// next run, losing the undo record, unless it sits in a `.oxisort` folder,
-/// which is never scanned (review m4).
+/// next run, losing the undo record, unless one of the folders between
+/// INPUT and it is one the scan never enters (`.oxisort`, by its exact
+/// name, or another skipped folder). The scan's own rule decides, so
+/// whatever it would pick up is refused (review m4, n1).
 fn check_journal_outside_input(journal: &JournalTarget, input: &Path) -> Result<(), UsageError> {
     let JournalTarget::File(p) = journal else {
         return Ok(());
     };
     let resolved = resolve_output(p)?;
-    let reserved = resolved
-        .components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case(RESERVED_DIR));
-    if resolved.starts_with(input) && !reserved {
+    let Ok(rel) = resolved.strip_prefix(input) else {
+        return Ok(());
+    };
+    let folders = rel.parent().into_iter().flat_map(Path::components);
+    if !folders
+        .into_iter()
+        .any(|c| crate::scan::is_skipped_dir(c.as_os_str()))
+    {
         return Err(usage(format!(
             "--journal {} is inside the input folder, where a later run would sort it \
              (put it outside INPUT, or under a {RESERVED_DIR} folder)",

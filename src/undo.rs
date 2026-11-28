@@ -427,6 +427,17 @@ impl Undo<'_> {
             self.sum.removed += 1;
             return;
         }
+        // A copy keeps its source's Finder lock (uchg), which forbids the
+        // unlink. It is proven redundant above, so unlock it. Never for a
+        // hard link: the flags belong to the inode the source shares.
+        if f.op == Op::Copy {
+            if let Err(e) = fsops::clear_lock_flags(dst) {
+                return self.error(format!(
+                    "{}: cannot unlock it to remove it: {e}",
+                    dst.display()
+                ));
+            }
+        }
         match fs::remove_file(dst) {
             Ok(()) => {
                 self.note(&Record::Unlink {

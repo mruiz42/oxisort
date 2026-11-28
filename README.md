@@ -200,7 +200,10 @@ original path is taken again, is left alone and reported (exit 1). A copy or
 hard link whose source is gone or changed is kept, since it may be the only
 copy left: a hard link must still share its source's inode, and a copy must
 have the same size and contents (blake3; the modification time with
-`--no-verify`). A remounted drive is fine: the device number isn't compared.
+`--no-verify`). A remounted drive is fine: the device number isn't compared. A
+Finder-locked (`uchg`) copy is unlocked and removed once proven identical
+to its source; a locked hard link or a locked file to move back is left in
+place and reported (unlock it with `chflags nouchg` and run undo again).
 Running undo twice is safe: what is already back counts as `already undone`.
 Undo writes its own journal (`…-undo.jsonl`), so an undo can be undone too.
 Undo refuses a journal that is corrupt, or that names any path outside the
