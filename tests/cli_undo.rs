@@ -317,11 +317,12 @@ fn non_utf8_names_round_trip() {
     .unwrap();
     let u = round_trip(&env, &["-m", "-o"]);
     assert_eq!(u.status.code(), Some(0), "{}", stderr(&u));
-    assert!(
-        fs::read_to_string(journal_in(&env.output))
-            .unwrap()
-            .contains("\"b64\"")
-    );
+    // The undo added its own journal; check the run's.
+    let run_journal = journals(&env.output)
+        .into_iter()
+        .find(|j| !j.to_string_lossy().ends_with("-undo.jsonl"))
+        .unwrap();
+    assert!(fs::read_to_string(run_journal).unwrap().contains("\"b64\""));
 }
 
 /// A hand-edited journal pointing outside the run's folders is refused
