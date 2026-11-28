@@ -168,5 +168,69 @@ pub fn drop_cache(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// BSD file flags that forbid renaming or unlinking a file: Finder's
+/// "Locked" (`uchg`), append-only, and their system variants.
+#[cfg(target_os = "macos")]
+const LOCK_FLAGS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+
+/// `fcopyfile(COPYFILE_ALL)` copies the source's flags, so a locked photo
+/// gives a locked temp that can be neither renamed into place nor removed.
+/// Clears the lock flags on the open temp and returns the ones it cleared,
+/// for [`restore_lock_flags`] on the final name.
+#[cfg(target_os = "macos")]
+pub fn take_lock_flags(file: &File) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    use std::os::macos::fs::MetadataExt;
+    let flags = file.metadata()?.st_flags();
+    let locked = flags & LOCK_FLAGS;
+    if locked != 0 {
+        // SAFETY: `file` is a valid open fd for the duration of the call.
+        check(unsafe { libc::fchflags(file.as_raw_fd(), flags & !LOCK_FLAGS) })?;
+    }
+    Ok(locked)
+}
+
+/// Sets `flags` again on `path` (after the rename), keeping its others.
+#[cfg(target_os = "macos")]
+pub fn restore_lock_flags(path: &Path, flags: u32) -> io::Result<()> {
+    use std::os::macos::fs::MetadataExt;
+    if flags == 0 {
+        return Ok(());
+    }
+    let now = std::fs::symlink_metadata(path)?.st_flags();
+    let p = cstr(path)?;
+    // SAFETY: `p` is a valid NUL-terminated string for the call.
+    check(unsafe { libc::lchflags(p.as_ptr(), now | flags) })
+}
+
+/// Clears the lock flags on `path`, so a temp we made can be removed.
+#[cfg(target_os = "macos")]
+pub fn clear_lock_flags(path: &Path) -> io::Result<()> {
+    use std::os::macos::fs::MetadataExt;
+    let now = std::fs::symlink_metadata(path)?.st_flags();
+    if now & LOCK_FLAGS == 0 {
+        return Ok(());
+    }
+    let p = cstr(path)?;
+    // SAFETY: `p` is a valid NUL-terminated string for the call.
+    check(unsafe { libc::lchflags(p.as_ptr(), now & !LOCK_FLAGS) })
+}
+
+/// Linux copies no such flags (`io::copy` plus mode and times).
+#[cfg(target_os = "linux")]
+pub fn take_lock_flags(_file: &File) -> io::Result<u32> {
+    Ok(0)
+}
+
+#[cfg(target_os = "linux")]
+pub fn restore_lock_flags(_path: &Path, _flags: u32) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn clear_lock_flags(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("fsops::sys has no implementation for this OS yet");

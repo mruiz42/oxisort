@@ -198,7 +198,9 @@ fn write_new(
         match sys::clone_file(&src_file, dst) {
             Ok(()) => {
                 if opts.durable {
-                    sync_path(dst)?;
+                    // The clone is ours (fclonefileat is exclusive): remove
+                    // it rather than leave a file the journal never records.
+                    sync_path(dst).inspect_err(|_| remove_partial(dst))?;
                     sync_parent(dst);
                 }
                 return Ok((CopyHow::Cloned, None));
@@ -232,6 +234,10 @@ fn write_new(
         sys::set_nocache(&temp_file).map_err(|e| fail(FsError::io("set F_NOCACHE")(e)))?;
     }
     sys::copy_contents(&src_file, &temp_file, &meta).map_err(|e| fail(FsError::io("copy")(e)))?;
+    // A locked (uchg) source gives a locked temp; unlock it so it can be
+    // renamed, and lock the final file again below.
+    let lock_flags =
+        sys::take_lock_flags(&temp_file).map_err(|e| fail(FsError::io("clear file flags")(e)))?;
     let sync = opts.durable || kind == Kind::Move;
     if sync {
         temp_file
@@ -261,6 +267,12 @@ fn write_new(
         }
     }
     let checked = place(&temp, dst, seam.force_unchecked).map_err(fail)?;
+    if let Err(e) = sys::restore_lock_flags(dst, lock_flags) {
+        log::warn!(
+            "{}: copied, but could not lock it again: {e}",
+            dst.display()
+        );
+    }
     if sync {
         sync_parent(dst);
     }
@@ -362,6 +374,9 @@ fn place(temp: &Path, dst: &Path, force_unchecked: bool) -> Result<bool, FsError
 /// Removes a file we created ourselves after a failure. Best effort: the
 /// original error is what gets reported.
 fn remove_partial(path: &Path) {
+    // A locked file can't be unlinked (macOS); the error that follows is
+    // the one reported if this fails.
+    let _ = sys::clear_lock_flags(path);
     if let Err(e) = fs::remove_file(path) {
         log::warn!("could not remove partial file {}: {e}", path.display());
     }
@@ -689,6 +704,53 @@ mod tests {
         let (how, _) = move_file_with(&src, &moved, &OPTS, &seam).unwrap();
         assert_eq!(how, MoveHow::CopiedAcrossDevicesUnchecked);
         assert!(how.is_unchecked());
+    }
+
+    /// Review M1: a Finder-locked (uchg) source copied by data (not cloned)
+    /// gives a locked final file and leaves no temp behind.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn locked_source_copies_and_stays_locked() {
+        use std::os::macos::fs::MetadataExt;
+        let (d, src) = setup();
+        let chflags = |flag: &str, p: &Path| {
+            assert!(
+                std::process::Command::new("chflags")
+                    .arg(flag)
+                    .arg(p)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        chflags("uchg", &src);
+        let dst = d.path().join("dst.bin");
+        let r = data_copy(&src, &dst, &Seam::default());
+        let locked = fs::symlink_metadata(&dst).map(|m| m.st_flags() & libc::UF_IMMUTABLE != 0);
+        let left = temps(d.path());
+        // Unlock before asserting, so the tempdir can always be removed.
+        chflags("nouchg", &src);
+        if dst.exists() {
+            chflags("nouchg", &dst);
+        }
+        assert_eq!(r.unwrap(), CopyHow::Copied);
+        assert!(locked.unwrap(), "the copy keeps the lock");
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(fs::read(&dst).unwrap(), b"hello world");
+
+        // A failure after the copy removes the locked temp too.
+        chflags("uchg", &src);
+        let boom = |_: &Path| -> io::Result<()> { Err(io::Error::other("injected")) };
+        let seam = Seam {
+            after_copy: Some(&boom),
+            ..Seam::default()
+        };
+        let other = d.path().join("other.bin");
+        let r = data_copy(&src, &other, &seam);
+        let left = temps(d.path());
+        chflags("nouchg", &src);
+        assert!(r.is_err());
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]
