@@ -18,7 +18,8 @@ use std::time::Instant;
 use indicatif::ProgressBar;
 use rayon::prelude::*;
 
-use crate::fsops::{self, CopyHow, FsError, WriteOpts};
+use crate::fsops::{self, CopyHow, FsError, MoveHow, WriteOpts};
+use crate::journal::{self, FileRec, Fingerprint, JPath, Op, Record, Writer};
 use crate::logging::{ACTION, Progress};
 use crate::model::{
     Action, DeleteGuard, DupHandling, DupHow, Mode, NotRun, Outcome, PlannedSidecar, SidecarError,
@@ -36,6 +37,7 @@ pub struct Stop {
 const STOP_NONE: u8 = 0;
 const STOP_INTERRUPTED: u8 = 1;
 const STOP_DISK_FULL: u8 = 2;
+const STOP_JOURNAL: u8 = 3;
 
 impl Stop {
     pub fn new() -> Self {
@@ -46,6 +48,7 @@ impl Stop {
     pub fn request(&self, why: NotRun) {
         let code = match why {
             NotRun::DiskFull => STOP_DISK_FULL,
+            NotRun::JournalFailed => STOP_JOURNAL,
             _ => STOP_INTERRUPTED,
         };
         let _ = self
@@ -61,6 +64,7 @@ impl Stop {
         match self.reason.load(Ordering::SeqCst) {
             STOP_INTERRUPTED => Some(NotRun::Interrupted),
             STOP_DISK_FULL => Some(NotRun::DiskFull),
+            STOP_JOURNAL => Some(NotRun::JournalFailed),
             _ => None,
         }
     }
@@ -223,6 +227,7 @@ fn stop_label(why: NotRun) -> &'static str {
     match why {
         NotRun::Interrupted => "interrupted",
         NotRun::DiskFull => "destination full",
+        NotRun::JournalFailed => "journal could not be written",
         NotRun::DependencyFailed => "a file they depend on failed",
     }
 }
@@ -231,6 +236,7 @@ fn stop_label(why: NotRun) -> &'static str {
 struct Exec<'a> {
     mode: Mode,
     opts: WriteOpts,
+    journal: Option<&'a Writer>,
     stop: &'a Stop,
     bar: ProgressBar,
     bytes: AtomicU64,
@@ -257,6 +263,7 @@ pub fn execute(
     plan: &Plan,
     mode: Mode,
     opts: WriteOpts,
+    journal: Option<&Writer>,
     io_pool: &rayon::ThreadPool,
     stop: &Stop,
     progress: &Progress,
@@ -279,6 +286,7 @@ pub fn execute(
     let ex = Exec {
         mode,
         opts,
+        journal,
         stop,
         bar: progress.bar(n_transfers as u64, "transferring"),
         bytes: AtomicU64::new(0),
@@ -305,7 +313,7 @@ pub fn execute(
         outcomes[i] = Some(o);
     }
 
-    let dir_errors = create_dirs(&plan::target_dirs(plan));
+    let dir_errors = create_dirs(&plan::target_dirs(plan), journal, stop);
 
     // Wave 1: transfers.
     let wave1: Vec<(usize, Outcome)> = io_pool.install(|| {
@@ -325,9 +333,9 @@ pub fn execute(
         Some(Outcome::Transferred { .. }) => Dependency::Done,
         // A transfer skipped by a stop never failed; the duplicate inherits
         // the stop's reason so it is reported (and counted) the same way.
-        Some(Outcome::NotRun(why @ (NotRun::Interrupted | NotRun::DiskFull))) => {
-            Dependency::Stopped(*why)
-        }
+        Some(Outcome::NotRun(
+            why @ (NotRun::Interrupted | NotRun::DiskFull | NotRun::JournalFailed),
+        )) => Dependency::Stopped(*why),
         _ => Dependency::Failed,
     };
     let deps: Vec<Dependency> = plan
@@ -364,15 +372,139 @@ pub fn execute(
 }
 
 /// Creates every target folder; returns the error for each one that failed.
-fn create_dirs(dirs: &[PathBuf]) -> HashMap<PathBuf, String> {
+fn create_dirs(
+    dirs: &[PathBuf],
+    journal: Option<&Writer>,
+    stop: &Stop,
+) -> HashMap<PathBuf, String> {
     let mut errors = HashMap::new();
+    let mut created = Vec::new();
     for d in dirs {
-        if let Err(e) = fs::create_dir_all(d) {
+        if let Err(e) = create_levels(d, &mut created) {
             log::error!("{}: create folder: {e}", d.display());
             errors.insert(d.clone(), format!("create folder {}: {e}", d.display()));
         }
     }
+    // One write for all of them, before any file moves: a kill in between
+    // can only leave empty folders out of the journal.
+    if let Some(j) = journal {
+        let recs: Vec<Record> = created
+            .iter()
+            .map(|level| Record::Mkdir { path: level.into() })
+            .collect();
+        if let Err(e) = j.records(&recs) {
+            log::error!("journal {}: {e}; stopping", j.path().display());
+            stop.request(NotRun::JournalFailed);
+        }
+    }
     errors
+}
+
+/// `create_dir_all` that reports, in `created` (top-down), each level it
+/// created itself, so the journal lets undo remove exactly those. A level
+/// that appears meanwhile (`EEXIST`) is not ours and isn't listed.
+///
+/// # Errors
+/// The first `mkdir` error, or `dir` existing as something else than a
+/// folder. `created` is complete up to the failure.
+pub fn create_levels(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    // mkdir first, as create_dir_all does: one syscall when the parent
+    // exists, which is the common case.
+    match fs::create_dir(dir) {
+        Ok(()) => {
+            created.push(dir.to_path_buf());
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return if fs::metadata(dir)?.is_dir() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} exists and is not a folder", dir.display()),
+                ))
+            };
+        }
+        Err(e) => return Err(e),
+    }
+    match dir.parent() {
+        Some(parent) => create_levels(parent, created)?,
+        None => return Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => {
+            created.push(dir.to_path_buf());
+            Ok(())
+        }
+        // Made by someone else meanwhile: not ours.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Writes one journal record. A failed write stops the run (plan decision:
+/// never do work undo can't see), with the error logged.
+pub(crate) fn note(journal: Option<&Writer>, stop: &Stop, rec: &Record) {
+    let Some(j) = journal else { return };
+    if let Err(e) = j.record(rec) {
+        log::error!("journal {}: {e}; stopping", j.path().display());
+        stop.request(NotRun::JournalFailed);
+    }
+}
+
+/// What one successful file operation did, for its journal record.
+struct Done {
+    how: &'static str,
+    blake3: Option<blake3::Hash>,
+}
+
+fn op_of(mode: Mode) -> Op {
+    match mode {
+        Mode::Copy => Op::Copy,
+        Mode::Move => Op::Move,
+        Mode::HardLink => Op::Link,
+        Mode::Symlink => Op::Symlink,
+    }
+}
+
+/// The `how` word stored in records.
+pub(crate) fn copy_how(how: CopyHow) -> &'static str {
+    match how {
+        CopyHow::Cloned => "cloned",
+        CopyHow::Copied => "copied",
+        CopyHow::CopiedUnchecked => "copied-unchecked",
+    }
+}
+
+/// The `how` word stored in records.
+pub(crate) fn move_how(how: MoveHow) -> &'static str {
+    match how {
+        MoveHow::Renamed => "renamed",
+        MoveHow::RenamedUnchecked => "renamed-unchecked",
+        MoveHow::CopiedAcrossDevices => "copied-across-devices",
+        MoveHow::CopiedAcrossDevicesUnchecked => "copied-across-devices-unchecked",
+    }
+}
+
+/// The record for a file oxisort just created at `dst`, fingerprinted now.
+pub(crate) fn file_rec(
+    op: Op,
+    src: &Path,
+    dst: &Path,
+    of: Option<&Path>,
+    how: &str,
+    blake3: Option<blake3::Hash>,
+) -> std::io::Result<FileRec> {
+    Ok(FileRec {
+        op,
+        how: how.to_owned(),
+        src: src.into(),
+        dst: dst.into(),
+        of: of.map(JPath::from),
+        fp: Fingerprint::of(dst)?,
+        blake3: blake3.as_ref().map(journal::hex),
+    })
 }
 
 impl Exec<'_> {
@@ -398,12 +530,16 @@ impl Exec<'_> {
                 log::error!("{}: {}: {e}", src.display(), self.mode.verb());
                 Outcome::Failed(format!("{}: {e}", self.mode.verb()))
             }
-            Ok(()) => {
+            Ok(d) => {
+                self.record(Record::Transfer, src, dst, None, &d);
                 let mut sidecar_errors = Vec::new();
                 let mut done = 0;
                 for sc in sidecars {
                     match self.one(&sc.src, &sc.dst) {
-                        Ok(()) => done += 1,
+                        Ok(d) => {
+                            self.record(Record::Sidecar, &sc.src, &sc.dst, None, &d);
+                            done += 1;
+                        }
                         Err(e) => {
                             let message =
                                 format!("{}: sidecar {}: {e}", sc.src.display(), self.mode.verb());
@@ -428,20 +564,51 @@ impl Exec<'_> {
         outcome
     }
 
+    /// Journals a file this run created (nothing without a journal).
+    fn record(
+        &self,
+        kind: fn(FileRec) -> Record,
+        src: &Path,
+        dst: &Path,
+        of: Option<&Path>,
+        done: &Done,
+    ) {
+        if self.journal.is_none() {
+            return;
+        }
+        match file_rec(op_of(self.mode), src, dst, of, done.how, done.blake3) {
+            Ok(rec) => note(self.journal, self.stop, &kind(rec)),
+            Err(e) => {
+                log::error!(
+                    "{}: cannot fingerprint for the journal: {e}; stopping",
+                    dst.display()
+                );
+                self.stop.request(NotRun::JournalFailed);
+            }
+        }
+    }
+
     /// One file operation in the run's mode. A full disk stops the run.
-    fn one(&self, src: &Path, dst: &Path) -> Result<(), FsError> {
+    fn one(&self, src: &Path, dst: &Path) -> Result<Done, FsError> {
         let opts = &self.opts;
+        let done = |how| Done { how, blake3: None };
         let r = match self.mode {
-            Mode::Copy => fsops::copy_file(src, dst, opts)
-                .map(|how| self.warn_if_unchecked(how == CopyHow::CopiedUnchecked)),
+            Mode::Copy => fsops::copy_file(src, dst, opts).map(|how| {
+                self.warn_if_unchecked(how == CopyHow::CopiedUnchecked);
+                done(copy_how(how))
+            }),
             Mode::Move => fsops::move_file(src, dst, opts).map(|(how, hash)| {
                 self.warn_if_unchecked(how.is_unchecked());
                 if hash.is_some() {
                     self.verified.fetch_add(1, Ordering::Relaxed);
                 }
+                Done {
+                    how: move_how(how),
+                    blake3: hash,
+                }
             }),
-            Mode::HardLink => fsops::hard_link(src, dst, opts),
-            Mode::Symlink => fsops::symlink(src, dst, opts),
+            Mode::HardLink => fsops::hard_link(src, dst, opts).map(|()| done("linked")),
+            Mode::Symlink => fsops::symlink(src, dst, opts).map(|()| done("symlinked")),
         };
         if let Err(e) = &r {
             if e.is_disk_full() {
@@ -517,19 +684,25 @@ impl Exec<'_> {
                     return Outcome::Failed(err.clone());
                 }
                 let verb = self.mode.verb();
-                if let Err(e) = self.one(src, dst) {
-                    log::error!("{}: duplicate {verb}: {e}", src.display());
-                    self.tick(*size);
-                    return Outcome::Failed(format!("duplicate {verb}: {e}"));
+                match self.one(src, dst) {
+                    Ok(d) => self.record(Record::DupFile, src, dst, Some(of), &d),
+                    Err(e) => {
+                        log::error!("{}: duplicate {verb}: {e}", src.display());
+                        self.tick(*size);
+                        return Outcome::Failed(format!("duplicate {verb}: {e}"));
+                    }
                 }
                 for sc in sidecars {
-                    if let Err(e) = self.one(&sc.src, &sc.dst) {
-                        let message = format!("{}: sidecar {verb}: {e}", sc.src.display());
-                        log::error!("{message}");
-                        sidecar_errors.push(SidecarError {
-                            src: sc.src.clone(),
-                            message,
-                        });
+                    match self.one(&sc.src, &sc.dst) {
+                        Ok(d) => self.record(Record::Sidecar, &sc.src, &sc.dst, None, &d),
+                        Err(e) => {
+                            let message = format!("{}: sidecar {verb}: {e}", sc.src.display());
+                            log::error!("{message}");
+                            sidecar_errors.push(SidecarError {
+                                src: sc.src.clone(),
+                                message,
+                            });
+                        }
                     }
                 }
                 self.tick(*size);
@@ -553,6 +726,13 @@ impl Exec<'_> {
                 if planned.verify {
                     self.verified.fetch_add(1, Ordering::Relaxed);
                 }
+                let rec = Record::DupDelete {
+                    src: src.as_path().into(),
+                    of: of.as_path().into(),
+                    size: *size,
+                    blake3: guard.hash.as_ref().map(journal::hex),
+                };
+                note(self.journal, self.stop, &rec);
                 DupHow::Deleted
             }
             DupHandling::AlreadyFiled { .. } => DupHow::AlreadyFiled,
@@ -645,7 +825,12 @@ pub struct RmdirTotals {
 /// first. Each folder is listed again right before removal and kept unless
 /// it holds only junk files (decision Q4), so a failed move upstream simply
 /// leaves its folder in place. `remove_dir` itself never deletes contents.
-pub fn remove_dirs(rmdirs: &[plan::RmDir], dry_run: bool, stop: &Stop) -> RmdirTotals {
+pub fn remove_dirs(
+    rmdirs: &[plan::RmDir],
+    dry_run: bool,
+    journal: Option<&Writer>,
+    stop: &Stop,
+) -> RmdirTotals {
     let mut t = RmdirTotals::default();
     for d in rmdirs {
         if dry_run {
@@ -664,12 +849,26 @@ pub fn remove_dirs(rmdirs: &[plan::RmDir], dry_run: bool, stop: &Stop) -> RmdirT
             break;
         }
         match remove_if_junk_only(&d.path) {
-            Ok(Some(junk)) => {
-                let mut lines = vec![format!("rmdir {}", d.path.display())];
-                lines.extend(junk.iter().map(|j| format!("  - {}", j.display())));
-                emit(&lines.join("\n"));
-                t.dirs += 1;
+            Ok(Some(JunkOnly { junk, removed })) => {
+                for j in &junk {
+                    note(journal, stop, &Record::JunkDelete { path: j.into() });
+                }
                 t.junk += junk.len();
+                if removed {
+                    note(
+                        journal,
+                        stop,
+                        &Record::Rmdir {
+                            path: d.path.as_path().into(),
+                        },
+                    );
+                    let mut lines = vec![format!("rmdir {}", d.path.display())];
+                    lines.extend(junk.iter().map(|j| format!("  - {}", j.display())));
+                    emit(&lines.join("\n"));
+                    t.dirs += 1;
+                } else {
+                    log::debug!("kept {} (something appeared)", d.path.display());
+                }
             }
             Ok(None) => log::debug!("kept {} (not empty)", d.path.display()),
             Err(e) => {
@@ -682,9 +881,17 @@ pub fn remove_dirs(rmdirs: &[plan::RmDir], dry_run: bool, stop: &Stop) -> RmdirT
     t
 }
 
-/// Removes `dir` if it holds nothing but junk files; returns the junk
-/// deleted, or `None` if the folder had other content.
-fn remove_if_junk_only(dir: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
+/// What [`remove_if_junk_only`] did to a folder holding only junk.
+struct JunkOnly {
+    /// Junk files deleted (journaled even if the folder then stays).
+    junk: Vec<PathBuf>,
+    /// False when something appeared after the junk was deleted.
+    removed: bool,
+}
+
+/// Removes `dir` if it holds nothing but junk files; `None` if the folder
+/// had other content (nothing is deleted then).
+fn remove_if_junk_only(dir: &Path) -> std::io::Result<Option<JunkOnly>> {
     let mut junk = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -698,9 +905,15 @@ fn remove_if_junk_only(dir: &Path) -> std::io::Result<Option<Vec<PathBuf>>> {
         fs::remove_file(j)?;
     }
     match fs::remove_dir(dir) {
-        Ok(()) => Ok(Some(junk)),
+        Ok(()) => Ok(Some(JunkOnly {
+            junk,
+            removed: true,
+        })),
         // Something appeared meanwhile: keep the folder.
-        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(Some(JunkOnly {
+            junk,
+            removed: false,
+        })),
         Err(e) => Err(e),
     }
 }
@@ -822,6 +1035,7 @@ mod tests {
                 &plan,
                 Mode::Move,
                 opts,
+                None,
                 &pool,
                 &Stop::new(),
                 &Progress::disabled(),
@@ -888,6 +1102,7 @@ mod tests {
             &plan,
             Mode::Move,
             WriteOpts::default(),
+            None,
             &pool,
             &Stop::new(),
             &Progress::disabled(),

@@ -25,6 +25,14 @@ All notable changes to oxisort are recorded here. The format follows
   as moves.
 
 ### Added
+- Run journal and undo: every real run that changes something writes
+  `OUTPUT/.oxisort/journal/<time>-<pid>.jsonl` (JSON Lines, one record per
+  operation), and `oxisort --undo JOURNAL` reverses it: moves go back,
+  copies and links are removed, removed folders come back. Files changed
+  since the run are left alone and reported; deleted duplicates and junk
+  are listed as not undoable. Undo supports `-n` and writes its own journal.
+  `--journal FILE` and `--no-journal` choose where (or whether) to write it.
+- `.oxisort` is reserved under OUTPUT: never scanned, sorted or targeted.
 - blake3 verification before any source is deleted: a cross-volume move
   re-reads its copy from the device (uncached) and compares it with the
   source before renaming it into place, and `--delete-duplicates` re-hashes

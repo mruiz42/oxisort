@@ -21,10 +21,12 @@ Inspired by [phockup](https://github.com/ivandokov/phockup).
 
 ```
 oxisort [OPTIONS] <INPUT> <OUTPUT>
+oxisort --undo <JOURNAL> [-n]
 
 oxisort ~/Downloads/card ~/Photos            # copy into ~/Photos/YYYY/MM/DD
 oxisort -m --rmdirs /Volumes/SD/DCIM ~/Photos # move, then tidy empty folders
 oxisort -n ~/inbox ~/Photos                  # dry run: show what would happen
+oxisort --undo ~/Photos/.oxisort/journal/20261128T090000Z-1234.jsonl  # reverse a run
 ```
 
 Files are named `YYYYMMDD-HHMMSS[subsec].ext` (lowercase extension) from the
@@ -57,6 +59,7 @@ TIFF-structured samples; a parse failure always falls back, never crashes.
 | Option | Meaning |
 |---|---|
 | `-m, --move` / `-l, --link` / `-s, --symlink` | Move, hard-link (same volume) or symlink (absolute target) instead of copying |
+| `--undo JOURNAL` | Reverse the run recorded in JOURNAL (see [Undo](#undo)). Takes no INPUT/OUTPUT; only `-n -q -v --progress --log --journal --no-journal --no-verify --durable` go with it |
 | `-n, --dry-run` | Print `[dry-run] would …` lines; change nothing |
 | `-d, --date-format FMT` | Folder layout, default `YYYY/MM/DD`. Tokens `YYYY YY MM M m DDD DD U W`; other text is literal |
 | `-o, --original-names` | Keep file names (still in dated folders) |
@@ -77,6 +80,10 @@ TIFF-structured samples; a parse failure always falls back, never crashes.
 | `--io-jobs N` | Parallel file transfers and duplicate hashing, i.e. full-file reads (default 4) |
 | `--progress`, `-q, --quiet`, `-v` | Progress bar / silence / more detail |
 | `--log FILE` | Append a timestamped log of every action and the summary |
+| `--journal FILE` | Write the run journal to FILE (must not exist) instead of `OUTPUT/.oxisort/journal/` |
+| `--no-journal` | Write no journal (the run can't be undone) |
+| `--no-verify` | Skip the blake3 re-read before deleting a source (see [Safety](#safety)) |
+| `--durable` | fsync every file and its folder (survives a power cut; 3-15x slower copies) |
 
 Exit codes: `0` ok, `1` some files failed (or the destination filled up: the
 summary then starts with `stopped: destination full`), `2` usage error
@@ -110,7 +117,7 @@ Every other copy is handled by one of three mutually exclusive policies:
 |---|---|
 | default | Filed under `OUTPUT/duplicates/<path relative to INPUT>`, original name kept, sidecars with it, in the run's own mode: copied (APFS clone where possible), moved with `-m`, hard-linked with `-l`, symlinked with `-s`. Name clashes there get `-2`, `-3`, …. |
 | `--skip-duplicates` | Reported only (`dup SRC == KEPT`); source and sidecars stay. |
-| `-m --delete-duplicates` | The source is deleted after re-checking that it and the kept copy still have their planned size and modification time (contents are not re-read); sidecars stay. |
+| `-m --delete-duplicates` | The source is deleted after re-checking that it and the kept copy still have their planned size and modification time, and that both still hash to the planned blake3 (skip that with `--no-verify`); sidecars stay. |
 
 - Re-runs don't pile up: in copy, link and symlink runs, a duplicate whose
   content is already in its place in the duplicates folder is reported
@@ -133,6 +140,44 @@ Every other copy is handled by one of three mutually exclusive policies:
   files whose size collides with an input are hashed, large ones first by
   their first and last 64 KiB, so a chance size match costs 128 KiB of reads.
   `-v` logs `dedupe: N size groups, M partial, K full hashes, X MiB read`.
+
+## Undo
+
+Every real run that changes something writes a journal,
+`OUTPUT/.oxisort/journal/<UTC time>-<pid>.jsonl`, and prints its path in the
+summary (`journal: …`). `oxisort --undo JOURNAL` reverses that run:
+
+- moved files go back to where they came from (missing source folders are
+  recreated); copies, hard links and symlinks are removed;
+- folders `--rmdirs` removed are recreated, and folders the run created are
+  removed once empty;
+- `-n` shows what undo would do and changes nothing.
+
+Undo never forces anything. A file that changed since the run (its size,
+modification time or inode differ, or a symlink points elsewhere), or whose
+original path is taken again, is left alone and reported (exit 1). A copy or
+hard link whose source is gone is kept, since it may be the only copy left.
+Running undo twice is safe: what is already back counts as `already undone`.
+Undo writes its own journal (`…-undo.jsonl`), so an undo can be undone too.
+Undo refuses a journal that names any path outside the run's INPUT and
+OUTPUT, or that is corrupt (exit 2, nothing touched).
+
+What can't be undone: duplicates deleted by `--delete-duplicates` and junk
+files (`.DS_Store` …) deleted by `--rmdirs`. Undo lists them and still exits
+0, since the run announced them.
+
+Limits:
+- Records are written as each file is done. A run killed with `kill -9` or a
+  second Ctrl-C can miss the last few operations in flight (up to
+  `--io-jobs`); undo warns that the journal ends early, and those files stay
+  in OUTPUT under their new names. A normal Ctrl-C loses nothing.
+- Without `--durable`, a power cut can also lose the journal's last records.
+- `.oxisort` is reserved: a folder of that name is never scanned or sorted,
+  and `--prefix`, `--no-date-dir`, `--duplicates-dir` or a date format can't
+  start with it. Journals are small text files; delete them once you no
+  longer need to undo.
+- If the journal can't be created (read-only `OUTPUT/.oxisort`), the run
+  stops before changing anything (exit 3). `--no-journal` runs without one.
 
 ## Safety
 

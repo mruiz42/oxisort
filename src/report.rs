@@ -47,6 +47,10 @@ pub struct RunSummary {
     pub not_run: usize,
     pub interrupted: bool,
     pub disk_full: bool,
+    /// A journal record could not be written; the run stopped.
+    pub journal_failed: bool,
+    /// The run's journal, for `--undo` (real runs that changed something).
+    pub journal_path: Option<std::path::PathBuf>,
 }
 
 impl RunSummary {
@@ -99,6 +103,7 @@ impl RunSummary {
                 match reason {
                     NotRun::Interrupted => self.interrupted = true,
                     NotRun::DiskFull => self.disk_full = true,
+                    NotRun::JournalFailed => self.journal_failed = true,
                     NotRun::DependencyFailed => {}
                 }
             }
@@ -113,7 +118,11 @@ impl RunSummary {
     pub fn exit_code(&self) -> u8 {
         if self.interrupted {
             130
-        } else if !self.errors.is_empty() || self.not_run > 0 || self.disk_full {
+        } else if !self.errors.is_empty()
+            || self.not_run > 0
+            || self.disk_full
+            || self.journal_failed
+        {
             1
         } else {
             0
@@ -160,6 +169,8 @@ impl RunSummary {
         // has to act on (free space), and it may have triggered the stop.
         let ended = if self.disk_full {
             "stopped: destination full after"
+        } else if self.journal_failed {
+            "stopped: journal could not be written after"
         } else if self.interrupted {
             "interrupted after"
         } else {
@@ -229,10 +240,15 @@ impl RunSummary {
                 "interrupted"
             } else if self.disk_full {
                 "destination full"
+            } else if self.journal_failed {
+                "journal could not be written"
             } else {
                 "a file they depend on failed"
             };
             let _ = writeln!(s, "  not run:          {} ({why})", self.not_run);
+        }
+        if let Some(j) = &self.journal_path {
+            let _ = writeln!(s, "  journal:          {} (undo with --undo)", j.display());
         }
         if self.dry_run {
             let _ = writeln!(s, "  (dry run, nothing changed)");
@@ -251,6 +267,7 @@ pub fn apply_stop(summary: &mut RunSummary, stop: &Stop) {
     match stop.reason() {
         Some(NotRun::Interrupted) => summary.interrupted = true,
         Some(NotRun::DiskFull) => summary.disk_full = true,
+        Some(NotRun::JournalFailed) => summary.journal_failed = true,
         Some(NotRun::DependencyFailed) | None => {}
     }
 }

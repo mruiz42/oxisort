@@ -84,9 +84,12 @@ impl Env {
     }
 }
 
+/// Sorted relative paths of every file and symlink under `root`, leaving
+/// out oxisort's own `.oxisort/` folder (run journals).
 pub fn tree(root: &Path) -> Vec<String> {
     let mut v: Vec<String> = walkdir::WalkDir::new(root)
         .into_iter()
+        .filter_entry(|e| e.file_name() != ".oxisort")
         .filter_map(Result::ok)
         .filter(|e| !e.file_type().is_dir())
         .map(|e| e.path().strip_prefix(root).unwrap().display().to_string())
@@ -108,4 +111,79 @@ pub fn sorted_lines(o: &Output) -> Vec<String> {
     let mut v: Vec<String> = stdout(o).lines().map(str::to_owned).collect();
     v.sort();
     v
+}
+
+/// One entry of a [`manifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Dir,
+    /// size, blake3 of the bytes, mtime.
+    File(u64, String, std::time::SystemTime),
+    Link(PathBuf),
+}
+
+/// Everything under `root` (folders, files with their content hash and
+/// mtime, symlinks with their target), keyed by relative path and sorted,
+/// leaving out `.oxisort/`. A missing `root` is empty. Undo round trips
+/// compare these before and after.
+pub fn manifest(root: &Path) -> Vec<(PathBuf, Item)> {
+    if fs::symlink_metadata(root).is_err() {
+        return Vec::new();
+    }
+    let mut v: Vec<(PathBuf, Item)> = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| e.file_name() != ".oxisort")
+        .map(|e| {
+            let e = e.unwrap();
+            let rel = e.path().strip_prefix(root).unwrap().to_path_buf();
+            let ft = e.file_type();
+            let item = if ft.is_dir() {
+                Item::Dir
+            } else if ft.is_symlink() {
+                Item::Link(fs::read_link(e.path()).unwrap())
+            } else {
+                let m = fs::metadata(e.path()).unwrap();
+                let bytes = fs::read(e.path()).unwrap();
+                Item::File(
+                    m.len(),
+                    blake3::hash(&bytes).to_hex().to_string(),
+                    m.modified().unwrap(),
+                )
+            };
+            (rel, item)
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+/// The journals under `out/.oxisort/journal`, oldest name first.
+pub fn journals(out: &Path) -> Vec<PathBuf> {
+    let dir = out.join(".oxisort/journal");
+    let mut v: Vec<PathBuf> = match fs::read_dir(&dir) {
+        Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+        Err(_) => Vec::new(),
+    };
+    v.sort();
+    v
+}
+
+/// The single run journal in `out` (panics if there isn't exactly one).
+pub fn journal_in(out: &Path) -> PathBuf {
+    let mut j = journals(out);
+    assert_eq!(j.len(), 1, "expected one journal: {j:?}");
+    j.pop().unwrap()
+}
+
+/// `oxisort --undo JOURNAL` plus `extra`.
+pub fn undo(journal: &Path, extra: &[&str]) -> Output {
+    Command::cargo_bin("oxisort")
+        .unwrap()
+        .env("TZ", "UTC")
+        .arg("--undo")
+        .arg(journal)
+        .args(extra)
+        .output()
+        .unwrap()
 }

@@ -245,10 +245,10 @@ pub fn build(
                 }),
                 None => {
                     let c = candidate(x, cfg);
-                    if inside_dup_dir(&c.target.dir, cfg) {
+                    if let Some(what) = inside_reserved(&c.target.dir, cfg) {
                         Err(Action::Fail {
                             error: format!(
-                                "target folder {} is inside the duplicates folder",
+                                "target folder {} is inside {what}",
                                 c.target.dir.display()
                             ),
                             src: c.src,
@@ -334,17 +334,23 @@ pub fn build(
     }
 }
 
-/// True if `dir` would put a main-tree file inside the duplicates folder
-/// (a `--date-format` whose first folder is its name). The CLI refuses the
-/// cases it can see (`--prefix`, `--no-date-dir`).
-fn inside_dup_dir(dir: &Path, cfg: &Config) -> bool {
-    let name = cfg.duplicates.dir.file_name().map(fold);
+/// What reserved folder `dir` would put a main-tree file in, if any: the
+/// duplicates folder or `.oxisort` (a `--date-format` whose first folder is
+/// one of those names, case-folded). The CLI refuses the cases it can see
+/// (`--prefix`, `--no-date-dir`).
+fn inside_reserved(dir: &Path, cfg: &Config) -> Option<&'static str> {
     let first = dir
         .strip_prefix(&cfg.output)
         .ok()
         .and_then(|rel| rel.components().next())
-        .map(|c| fold(c.as_os_str()));
-    first.is_some() && first == name
+        .map(|c| fold(c.as_os_str()))?;
+    if Some(&first) == cfg.duplicates.dir.file_name().map(fold).as_ref() {
+        Some("the duplicates folder")
+    } else if first == fold(std::ffi::OsStr::new(crate::journal::RESERVED_DIR)) {
+        Some("oxisort's reserved folder .oxisort")
+    } else {
+        None
+    }
 }
 
 /// Plan step 4e (I/O part): lists the duplicates-folder targets and, for
@@ -1993,9 +1999,15 @@ mod tests {
         .unwrap()
         .into_config()
         .unwrap();
-        assert!(inside_dup_dir(&root.join("out/Duplicates/2017"), &cfg));
-        assert!(!inside_dup_dir(&root.join("out/2017/duplicates"), &cfg));
-        assert!(!inside_dup_dir(&root.join("out/unknown"), &cfg));
+        let inside = |p: &str| inside_reserved(&root.join(p), &cfg);
+        assert_eq!(inside("out/Duplicates/2017"), Some("the duplicates folder"));
+        assert_eq!(
+            inside("out/.OXISORT/2017"),
+            Some("oxisort's reserved folder .oxisort")
+        );
+        assert_eq!(inside("out/2017/duplicates"), None);
+        assert_eq!(inside("out/2017/.oxisort"), None);
+        assert_eq!(inside("out/unknown"), None);
     }
 
     /// U21.

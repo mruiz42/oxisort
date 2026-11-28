@@ -11,8 +11,11 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-/// Folders that are never entered: OS metadata and NAS thumbnail stores.
+/// Folders that are never entered: OS metadata, NAS thumbnail stores, and
+/// oxisort's own `.oxisort` (run journals; matched by name, so a stray one
+/// from an earlier in-place run is skipped too).
 const SKIP_DIRS: &[&str] = &[
+    crate::journal::RESERVED_DIR,
     ".Trashes",
     ".Spotlight-V100",
     ".fseventsd",
