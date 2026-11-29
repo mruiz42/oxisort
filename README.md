@@ -255,12 +255,14 @@ Limits:
 - **Verification.** No source is deleted until its copy is proven identical
   by blake3: cross-volume moves (above) and `--delete-duplicates` (both files
   are re-hashed right before the delete and must match the hash planning
-  found). Same-volume moves are renames and need no check. Measured cost on
-  this Mac (APFS disk image as the target): a cross-volume move of 200 × 3 MB
-  files took 7.4 s instead of 5.9 s (+26%); `--delete-duplicates` of 100
-  pairs took 1.59 s instead of 1.47 s. `--no-verify` skips the re-read and
-  keeps only the size and modification-time checks; the summary then says
-  `verification: skipped (--no-verify)`.
+  found). Same-volume moves are renames and need no check. The check reads
+  every moved file back from the destination drive, so **a move to another
+  drive takes about twice as long**: on a USB SSD (exFAT), 150 photos
+  (1.8 GB) took 22.7 s instead of 11.3 s, and one 300 MB file 1.1 s instead
+  of 0.5 s. `--delete-duplicates` of 100 pairs took 1.59 s instead of
+  1.47 s. `--no-verify` skips the re-read (moves are then as fast as in
+  0.1) and keeps only the size and modification-time checks; the summary
+  then says `verification: skipped (--no-verify)`.
 - Duplicates are size-checked, then blake3-hashed (equality is decided by the
   full hash). Filing a duplicate never removes it: it is moved or copied with
   the same no-clobber primitives as any other file. Right before deleting,
