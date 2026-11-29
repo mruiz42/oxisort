@@ -4,7 +4,7 @@ All notable changes to oxisort are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## 0.2.0-beta.1 - 2026-11-28
+## 0.2.0-beta.1 - 2026-11-29
 
 ### Added
 - Run journal and undo: every real run that changes something writes
