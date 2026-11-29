@@ -34,13 +34,23 @@ pub struct RunSummary {
     pub skipped_unknown: usize,
     pub scan: ScanCounts,
     pub shared_sidecars: usize,
+    /// `.oxisort-tmp-*` files from an interrupted run (input and output).
+    pub leftovers: usize,
     pub dirs_removed: usize,
     pub junk_removed: usize,
+    /// Files blake3-verified before a source was deleted.
+    pub verified: usize,
+    /// `--no-verify` was given.
+    pub verify_skipped: bool,
     /// `path: message` for every failure (files, sidecars, scan errors).
     pub errors: Vec<String>,
     pub not_run: usize,
     pub interrupted: bool,
     pub disk_full: bool,
+    /// A journal record could not be written; the run stopped.
+    pub journal_failed: bool,
+    /// The run's journal, for `--undo` (real runs that changed something).
+    pub journal_path: Option<std::path::PathBuf>,
 }
 
 impl RunSummary {
@@ -93,6 +103,7 @@ impl RunSummary {
                 match reason {
                     NotRun::Interrupted => self.interrupted = true,
                     NotRun::DiskFull => self.disk_full = true,
+                    NotRun::JournalFailed => self.journal_failed = true,
                     NotRun::DependencyFailed => {}
                 }
             }
@@ -107,7 +118,11 @@ impl RunSummary {
     pub fn exit_code(&self) -> u8 {
         if self.interrupted {
             130
-        } else if !self.errors.is_empty() || self.not_run > 0 || self.disk_full {
+        } else if !self.errors.is_empty()
+            || self.not_run > 0
+            || self.disk_full
+            || self.journal_failed
+        {
             1
         } else {
             0
@@ -154,6 +169,8 @@ impl RunSummary {
         // has to act on (free space), and it may have triggered the stop.
         let ended = if self.disk_full {
             "stopped: destination full after"
+        } else if self.journal_failed {
+            "stopped: journal could not be written after"
         } else if self.interrupted {
             "interrupted after"
         } else {
@@ -180,7 +197,7 @@ impl RunSummary {
         let _ = writeln!(
             s,
             "  skipped:          type {}, date range {}, unknown {}, ignored {}, symlinks {}, \
-             system folders {}, orphan sidecars {}, shared sidecars {}",
+             system folders {}, orphan sidecars {}, shared sidecars {}, leftover temp files {}",
             self.skipped_type,
             self.skipped_range,
             self.skipped_unknown,
@@ -188,13 +205,23 @@ impl RunSummary {
             c.symlinks,
             c.skipped_dirs,
             c.orphan_sidecars,
-            self.shared_sidecars
+            self.shared_sidecars,
+            self.leftovers
         );
         if self.dirs_removed > 0 || self.junk_removed > 0 {
             let _ = writeln!(
                 s,
                 "  folders removed:  {} (junk files removed {})",
                 self.dirs_removed, self.junk_removed
+            );
+        }
+        if self.verify_skipped {
+            let _ = writeln!(s, "  verification:     skipped (--no-verify)");
+        } else if self.verified > 0 {
+            let _ = writeln!(
+                s,
+                "  verification:     {} files checked (blake3)",
+                self.verified
             );
         }
         let _ = writeln!(s, "  errors:           {}", self.errors.len());
@@ -213,10 +240,15 @@ impl RunSummary {
                 "interrupted"
             } else if self.disk_full {
                 "destination full"
+            } else if self.journal_failed {
+                "journal could not be written"
             } else {
                 "a file they depend on failed"
             };
             let _ = writeln!(s, "  not run:          {} ({why})", self.not_run);
+        }
+        if let Some(j) = &self.journal_path {
+            let _ = writeln!(s, "  journal:          {} (undo with --undo)", j.display());
         }
         if self.dry_run {
             let _ = writeln!(s, "  (dry run, nothing changed)");
@@ -235,6 +267,7 @@ pub fn apply_stop(summary: &mut RunSummary, stop: &Stop) {
     match stop.reason() {
         Some(NotRun::Interrupted) => summary.interrupted = true,
         Some(NotRun::DiskFull) => summary.disk_full = true,
+        Some(NotRun::JournalFailed) => summary.journal_failed = true,
         Some(NotRun::DependencyFailed) | None => {}
     }
 }

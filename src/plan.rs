@@ -39,6 +39,8 @@ pub struct Plan {
     pub actions: Vec<Action>,
     /// Source folders `--rmdirs` will remove, deepest first.
     pub rmdirs: Vec<RmDir>,
+    /// Temp files from an interrupted run found by the OUT walk.
+    pub out_leftovers: Vec<PathBuf>,
 }
 
 /// A source folder expected to be empty (apart from junk) after the run.
@@ -243,10 +245,10 @@ pub fn build(
                 }),
                 None => {
                     let c = candidate(x, cfg);
-                    if inside_dup_dir(&c.target.dir, cfg) {
+                    if let Some(what) = inside_reserved(&c.target.dir, cfg) {
                         Err(Action::Fail {
                             error: format!(
-                                "target folder {} is inside the duplicates folder",
+                                "target folder {} is inside {what}",
                                 c.target.dir.display()
                             ),
                             src: c.src,
@@ -315,6 +317,11 @@ pub fn build(
         }))
         .collect();
     let hashes = dedupe::hash_contents(&members, &pools.io, stop);
+    // Same condition as the OUT walk: only a run with work reports them.
+    let mut out_leftovers = out.leftovers().to_vec();
+    if !cands.is_empty() {
+        out_leftovers.extend(OutIndex::dup_dir_leftovers(&cfg.duplicates.dir));
+    }
 
     let mut actions = resolve(staged, &index, &out, &hashes, cfg.duplicates.policy);
     if cfg.duplicates.policy == DupPolicy::File {
@@ -325,20 +332,30 @@ pub fn build(
     } else {
         Vec::new()
     };
-    Plan { actions, rmdirs }
+    Plan {
+        actions,
+        rmdirs,
+        out_leftovers,
+    }
 }
 
-/// True if `dir` would put a main-tree file inside the duplicates folder
-/// (a `--date-format` whose first folder is its name). The CLI refuses the
-/// cases it can see (`--prefix`, `--no-date-dir`).
-fn inside_dup_dir(dir: &Path, cfg: &Config) -> bool {
-    let name = cfg.duplicates.dir.file_name().map(fold);
+/// What reserved folder `dir` would put a main-tree file in, if any: the
+/// duplicates folder or `.oxisort` (a `--date-format` whose first folder is
+/// one of those names, case-folded). The CLI refuses the cases it can see
+/// (`--prefix`, `--no-date-dir`).
+fn inside_reserved(dir: &Path, cfg: &Config) -> Option<&'static str> {
     let first = dir
         .strip_prefix(&cfg.output)
         .ok()
         .and_then(|rel| rel.components().next())
-        .map(|c| fold(c.as_os_str()));
-    first.is_some() && first == name
+        .map(|c| fold(c.as_os_str()))?;
+    if Some(&first) == cfg.duplicates.dir.file_name().map(fold).as_ref() {
+        Some("the duplicates folder")
+    } else if first == fold(std::ffi::OsStr::new(crate::journal::RESERVED_DIR)) {
+        Some("oxisort's reserved folder .oxisort")
+    } else {
+        None
+    }
 }
 
 /// Plan step 4e (I/O part): lists the duplicates-folder targets and, for
@@ -893,7 +910,7 @@ pub(crate) fn resolve(
                     path,
                     dev_ino,
                     mtime,
-                }) => duplicate(c, path, (dev_ino, mtime), None, policy),
+                }) => duplicate(c, path, (dev_ino, mtime), None, &key, policy),
                 Some(Keeper::InPlace { task: k, .. }) if k == task => {
                     Action::AlreadyInPlace { src: c.src }
                 }
@@ -902,12 +919,12 @@ pub(crate) fn resolve(
                     dev_ino,
                     mtime,
                     ..
-                }) => duplicate(c, src, (dev_ino, mtime), None, policy),
+                }) => duplicate(c, src, (dev_ino, mtime), None, &key, policy),
                 Some(Keeper::Planned {
                     task: k,
                     dst,
                     dev_ino,
-                }) => duplicate(c, dst, (dev_ino, None), Some(k), policy),
+                }) => duplicate(c, dst, (dev_ino, None), Some(k), &key, policy),
                 None => {
                     let dev_ino = c.dev_ino;
                     let action = r.place(c);
@@ -1050,6 +1067,7 @@ fn duplicate(
     of: PathBuf,
     (of_dev_ino, of_mtime): (DevIno, Option<SystemTime>),
     depends_on: Option<usize>,
+    key: &ContentKey,
     policy: DupPolicy,
 ) -> Action {
     let handling = match policy {
@@ -1060,6 +1078,12 @@ fn duplicate(
         DupPolicy::Delete => DupHandling::Delete(DeleteGuard {
             src_mtime: c.mtime,
             of_mtime,
+            // An inode-keyed match is the same inode (KeepSameFile above),
+            // so a delete always comes from a hashed key.
+            hash: match key {
+                ContentKey::Hash(_, h) => Some(*h),
+                ContentKey::Inode(_) => None,
+            },
         }),
     };
     Action::Duplicate {
@@ -1309,13 +1333,13 @@ mod tests {
         w.file(OUT, "x.jpg", 5, 99, Some(7));
         w.content(11, 7);
         let acts = w.resolve(vec![cand("/in/a.jpg", "x", 5, 11)], DupPolicy::Delete);
+        let guard = DeleteGuard {
+            hash: Some(blake3::hash(&[7])),
+            ..DeleteGuard::default()
+        };
         assert_eq!(
             dup(&acts[0]),
-            (
-                format!("{OUT}/x.jpg"),
-                None,
-                DupHandling::Delete(DeleteGuard::default())
-            )
+            (format!("{OUT}/x.jpg"), None, DupHandling::Delete(guard))
         );
     }
 
@@ -1567,13 +1591,13 @@ mod tests {
         w.file(OUT, "x-3.jpg", 5, 93, Some(3));
         w.content(11, 3);
         let acts = w.resolve(vec![cand("/in/a.jpg", "x", 5, 11)], DupPolicy::Delete);
+        let guard = DeleteGuard {
+            hash: Some(blake3::hash(&[3])),
+            ..DeleteGuard::default()
+        };
         assert_eq!(
             dup(&acts[0]),
-            (
-                format!("{OUT}/x-3.jpg"),
-                None,
-                DupHandling::Delete(DeleteGuard::default())
-            )
+            (format!("{OUT}/x-3.jpg"), None, DupHandling::Delete(guard))
         );
     }
 
@@ -1980,9 +2004,15 @@ mod tests {
         .unwrap()
         .into_config()
         .unwrap();
-        assert!(inside_dup_dir(&root.join("out/Duplicates/2017"), &cfg));
-        assert!(!inside_dup_dir(&root.join("out/2017/duplicates"), &cfg));
-        assert!(!inside_dup_dir(&root.join("out/unknown"), &cfg));
+        let inside = |p: &str| inside_reserved(&root.join(p), &cfg);
+        assert_eq!(inside("out/Duplicates/2017"), Some("the duplicates folder"));
+        assert_eq!(
+            inside("out/.OXISORT/2017"),
+            Some("oxisort's reserved folder .oxisort")
+        );
+        assert_eq!(inside("out/2017/duplicates"), None);
+        assert_eq!(inside("out/2017/.oxisort"), None);
+        assert_eq!(inside("out/unknown"), None);
     }
 
     /// U21.
@@ -2315,9 +2345,12 @@ mod tests {
                 // Step 4e (filing) is checked separately, in U17's test.
                 DupPolicy::File | DupPolicy::Skip => DupHandling::Report,
                 DupPolicy::Delete if o.ino == keeper.0 => DupHandling::KeepSameFile,
+                // A delete is always a content match: the full hash
+                // the fake reader gives class `cid`.
                 DupPolicy::Delete => DupHandling::Delete(DeleteGuard {
                     src_mtime: c.mtime,
                     of_mtime: keeper.1,
+                    hash: Some(blake3::hash(&[o.cid as u8, 0])),
                 }),
             }
         };

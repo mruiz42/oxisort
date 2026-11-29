@@ -21,6 +21,7 @@ pub mod exec;
 pub mod extract;
 pub mod fsops;
 pub mod hash;
+pub mod journal;
 pub mod logging;
 pub mod metadata;
 pub mod model;
@@ -29,6 +30,7 @@ pub mod report;
 pub mod scan;
 pub mod signal;
 pub mod tiffdate;
+pub mod undo;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -128,13 +130,34 @@ pub fn plan_run(
     }
 
     let spinner = progress.spinner("planning");
-    let plan = plan::build(extracted, &scanned.dirs, cfg, pools, stop);
+    let mut plan = plan::build(extracted, &scanned.dirs, cfg, pools, stop);
     spinner.finish_and_clear();
+    // Reported before any stop check, so even an interrupted run says so.
+    scanned.leftovers.append(&mut plan.out_leftovers);
+    warn_leftovers(&scanned.leftovers);
     // A stop during hashing leaves an incomplete hash map; discard the plan.
     if stopped_before(stop, "executing") {
         return (scanned, Plan::default());
     }
     (scanned, plan)
+}
+
+/// One warning listing every temp file an interrupted run left behind
+/// (issue #1). They are never deleted automatically: a leftover is a
+/// partial copy whose source still exists, but only the user can be sure.
+fn warn_leftovers(leftovers: &[PathBuf]) {
+    if leftovers.is_empty() {
+        return;
+    }
+    let list: Vec<String> = leftovers
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect();
+    log::warn!(
+        "{} leftover temp files from an interrupted run (not touched; delete them by hand):\n{}",
+        leftovers.len(),
+        list.join("\n")
+    );
 }
 
 /// True (and logged) if the run should stop before `phase`.
@@ -155,8 +178,9 @@ fn stopped_before(stop: &Stop, phase: &str) -> bool {
 pub fn run(cfg: &Config, stop: &Stop, progress: &Progress) -> Result<RunSummary, FatalError> {
     let started = Instant::now();
     let pools = Pools::new(cfg.jobs, cfg.io_jobs)?;
+    let mut output_created = Vec::new();
     if !cfg.dry_run {
-        std::fs::create_dir_all(&cfg.output).map_err(|e| {
+        exec::create_levels(&cfg.output, &mut output_created).map_err(|e| {
             FatalError(format!(
                 "cannot create output {}: {e}",
                 cfg.output.display()
@@ -164,27 +188,136 @@ pub fn run(cfg: &Config, stop: &Stop, progress: &Progress) -> Result<RunSummary,
         })?;
     }
     let (scanned, plan) = plan_run(cfg, &pools, stop, progress);
-    let outcomes = if cfg.dry_run {
-        exec::simulate(&plan, cfg.mode)
-    } else if let Some(why) = stop.reason() {
-        exec::not_run(&plan, why)
+    let journal = if !cfg.dry_run && stop.reason().is_none() && changes_anything(&plan) {
+        open_journal(cfg, &output_created)?
     } else {
-        exec::execute(&plan, cfg.mode, &pools.io, stop, progress)
+        None
+    };
+    let (outcomes, verified) = if cfg.dry_run {
+        (exec::simulate(&plan, cfg.mode), 0)
+    } else if let Some(why) = stop.reason() {
+        (exec::not_run(&plan, why), 0)
+    } else {
+        let opts = fsops::WriteOpts {
+            durable: cfg.durable,
+            verify: cfg.verify,
+        };
+        let done = exec::execute(
+            &plan,
+            cfg.mode,
+            opts,
+            journal.as_ref(),
+            &pools.io,
+            stop,
+            progress,
+        );
+        (done.outcomes, done.verified)
     };
 
     let mut summary = summarize(cfg, &scanned, &plan, &outcomes);
-    let rm = exec::remove_dirs(&plan.rmdirs, cfg.dry_run, stop);
+    summary.verified = verified;
+    let rm = exec::remove_dirs(&plan.rmdirs, cfg.dry_run, journal.as_ref(), stop);
     summary.dirs_removed = rm.dirs;
     summary.junk_removed = rm.junk;
     summary.errors.extend(rm.errors);
     // A stop after the last task started leaves no NotRun outcome behind.
     report::apply_stop(&mut summary, stop);
+    if let Some(j) = &journal {
+        let end = journal::Record::End {
+            complete: stop.reason().is_none(),
+            errors: summary.errors.len(),
+        };
+        exec::note(Some(j), stop, &end);
+        report::apply_stop(&mut summary, stop);
+        summary.journal_path = Some(j.path().to_path_buf());
+    }
     log::info!(
         target: SUMMARY,
         "{}",
         summary.render(cfg.mode, started.elapsed(), plan.actions.len())
     );
     Ok(summary)
+}
+
+/// True if executing `plan` would create, move or delete anything, which
+/// is when a journal is written.
+fn changes_anything(plan: &Plan) -> bool {
+    use crate::model::{Action, DupHandling};
+    !plan.rmdirs.is_empty()
+        || plan.actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Transfer { .. }
+                    | Action::Duplicate {
+                        handling: DupHandling::File { .. } | DupHandling::Delete(_),
+                        ..
+                    }
+            )
+        })
+}
+
+/// Opens the run journal and writes its header plus a `mkdir` record for
+/// each OUTPUT level this run created. `--no-journal` gives `None`.
+///
+/// # Errors
+/// A journal that can't be created is fatal before any change (exit 3):
+/// oxisort never does work it can't undo unless told to.
+fn open_journal(
+    cfg: &Config,
+    output_created: &[PathBuf],
+) -> Result<Option<journal::Writer>, FatalError> {
+    use crate::model::{DupPolicy, JournalTarget};
+    let w = match &cfg.journal {
+        JournalTarget::Disabled => return Ok(None),
+        JournalTarget::Default => journal::Writer::create_in(
+            &cfg.output.join(journal::RESERVED_DIR).join("journal"),
+            "",
+            cfg.durable,
+        ),
+        JournalTarget::File(p) => journal::Writer::create(p, cfg.durable),
+    };
+    let w = w.map_err(|e| {
+        FatalError(format!(
+            "cannot create the run journal: {e} (use --no-journal to run without one)"
+        ))
+    })?;
+    let mut irreversible = Vec::new();
+    if cfg.duplicates.policy == DupPolicy::Delete {
+        irreversible.push("dup-delete".to_owned());
+    }
+    if cfg.rmdirs {
+        irreversible.push("junk-delete".to_owned());
+    }
+    let header = journal::Header {
+        oxisort: env!("CARGO_PKG_VERSION").to_owned(),
+        argv: cfg.argv.iter().map(|a| journal::JPath(a.into())).collect(),
+        mode: cfg.mode.verb().to_owned(),
+        input: cfg.input.as_path().into(),
+        output: cfg.output.as_path().into(),
+        started: journal::now_rfc3339(),
+        verify: cfg.verify,
+        durable: cfg.durable,
+        delete_duplicates: cfg.duplicates.policy == DupPolicy::Delete,
+        rmdirs: cfg.rmdirs,
+        io_jobs: cfg.io_jobs,
+        irreversible,
+        undo_of: None,
+    };
+    let write = |rec: &journal::Record| {
+        w.record(rec).map_err(|e| {
+            FatalError(format!(
+                "cannot write the run journal {}: {e} (use --no-journal to run without one)",
+                w.path().display()
+            ))
+        })
+    };
+    write(&journal::Record::Header(header))?;
+    for level in output_created {
+        write(&journal::Record::Mkdir {
+            path: level.as_path().into(),
+        })?;
+    }
+    Ok(Some(w))
 }
 
 /// Folds scan counts and per-action outcomes into the run summary.
@@ -206,6 +339,8 @@ pub fn summarize(
             .into_owned(),
         scan: scanned.counts.clone(),
         shared_sidecars: scanned.shared_sidecars.len(),
+        leftovers: scanned.leftovers.len(),
+        verify_skipped: !cfg.verify,
         ..RunSummary::default()
     };
     summary.errors.extend(

@@ -158,12 +158,51 @@ pub struct Config {
     pub max_depth: Option<usize>,
     pub duplicates: Duplicates,
     pub rmdirs: bool,
+    /// `--durable`: fsync every written file and its folder.
+    pub durable: bool,
+    /// Re-read and blake3-check before deleting any source (off with
+    /// `--no-verify`).
+    pub verify: bool,
     pub jobs: usize,
     pub io_jobs: usize,
     pub verbosity: Verbosity,
     pub progress: bool,
     /// Absolute path of the `--log` file, if any (excluded from the scan).
     pub log_file: Option<PathBuf>,
+    /// Where the run journal goes (`--journal`, `--no-journal`).
+    pub journal: JournalTarget,
+    /// The raw command line, for the journal header (set by `main`).
+    pub argv: Vec<std::ffi::OsString>,
+}
+
+/// The validated `--undo JOURNAL` configuration.
+#[derive(Debug, Clone)]
+pub struct UndoConfig {
+    /// Absolute path of the journal to reverse.
+    pub journal: PathBuf,
+    pub dry_run: bool,
+    pub verbosity: Verbosity,
+    pub progress: bool,
+    pub log_file: Option<PathBuf>,
+    /// Where undo writes its own journal.
+    pub journal_out: JournalTarget,
+    /// Verify cross-device moves back (as for a run).
+    pub verify: bool,
+    pub durable: bool,
+    /// The raw command line, for the undo journal's header.
+    pub argv: Vec<std::ffi::OsString>,
+}
+
+/// Where a real run writes its journal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum JournalTarget {
+    /// `OUTPUT/.oxisort/journal/<UTC time>-<pid>.jsonl`.
+    #[default]
+    Default,
+    /// `--journal FILE` (must not exist yet).
+    File(PathBuf),
+    /// `--no-journal`: the run can't be undone.
+    Disabled,
 }
 
 /// What happens to an input whose content already exists (plan A1).
@@ -221,6 +260,10 @@ pub struct DeleteGuard {
     /// kept copy itself (`depends_on` is set): it doesn't exist at planning,
     /// and its mtime after a copy depends on the target's time resolution.
     pub of_mtime: Option<SystemTime>,
+    /// The content hash both files had at planning (always set for a
+    /// planned delete: duplicates are decided by full hash). Checked again
+    /// right before deleting, unless `--no-verify`.
+    pub hash: Option<blake3::Hash>,
 }
 
 /// Why a file was deliberately not processed.
@@ -305,6 +348,9 @@ impl Action {
 pub enum NotRun {
     Interrupted,
     DiskFull,
+    /// A journal record could not be written, so the run stopped rather
+    /// than do work it can't undo.
+    JournalFailed,
     /// The transfer it depended on failed.
     DependencyFailed,
 }

@@ -1,6 +1,6 @@
 [package]
 name = "oxisort"
-version = "0.1.0-beta.1"
+version = "0.2.0-beta.1"
 edition = "2024"
 rust-version = "1.85"
 description = "An extremely fast photo and video organizer, written in Rust"
@@ -34,6 +34,9 @@ indicatif = "=0.18.6"
 log = "=0.4.35"
 thiserror = "=2.0.21"
 libc = "=0.2.191"
+# The run journal (#3): JSON Lines records.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
 
 [dev-dependencies]
 assert_cmd = "=2.2.2"

@@ -13,7 +13,11 @@ use clap::Parser;
 
 use crate::date::{DEFAULT_REGEX, FilenameRegex, parse_tz};
 use crate::dateformat::DirFormat;
-use crate::model::{Config, DateField, DupPolicy, Duplicates, Kind, Mode, Verbosity, Zone};
+use crate::journal::RESERVED_DIR;
+use crate::model::{
+    Config, DateField, DupPolicy, Duplicates, JournalTarget, Kind, Mode, UndoConfig, Verbosity,
+    Zone,
+};
 
 const DATE_FIELD_HELP: &str = "Date sources, in priority order (space or comma separated, \
 case-insensitive): DateTimeOriginal, CreateDate (alias DateTimeDigitized), ModifyDate \
@@ -27,13 +31,35 @@ sends videos to the filename/--timestamp fallbacks";
 /// go to OUTPUT/unknown with their original name. Existing files are never
 /// overwritten.
 #[derive(Debug, Parser)]
-#[command(name = "oxisort", version, about, long_about)]
+#[command(
+    name = "oxisort",
+    version,
+    about,
+    long_about,
+    override_usage = "oxisort [OPTIONS] <INPUT> <OUTPUT>\n       oxisort --undo <JOURNAL> [-n] [-q|-v]"
+)]
+// Flags that only make sense when sorting, so `--undo` refuses them. Flags
+// with defaults count only when given explicitly.
+#[command(group(clap::ArgGroup::new("sorting").multiple(true).args([
+    "move_files", "link", "symlink", "date_format", "original_names", "prefix",
+    "suffix", "no_date_dir", "date_field", "regex", "timestamp", "tz", "file_type",
+    "from", "to", "skip_unknown", "max_depth", "duplicates_dir", "skip_duplicates",
+    "delete_duplicates", "rmdirs", "jobs", "io_jobs",
+])))]
 pub struct Args {
     /// Folder to read photos and videos from.
-    pub input: PathBuf,
+    #[arg(required_unless_present = "undo")]
+    pub input: Option<PathBuf>,
 
     /// Folder to organize into (created if missing).
-    pub output: PathBuf,
+    #[arg(required_unless_present = "undo")]
+    pub output: Option<PathBuf>,
+
+    /// Reverse the run recorded in JOURNAL (OUTPUT/.oxisort/journal/…):
+    /// moves files back, removes copies and links, recreates removed
+    /// folders. Files changed since the run are left alone and reported.
+    #[arg(long, value_name = "JOURNAL", conflicts_with_all = ["input", "output", "sorting"])]
+    pub undo: Option<PathBuf>,
 
     /// Move files instead of copying them.
     #[arg(short = 'm', long = "move", group = "mode")]
@@ -139,6 +165,16 @@ pub struct Args {
     #[arg(long, requires = "move_files", conflicts_with_all = ["link", "symlink"])]
     pub rmdirs: bool,
 
+    /// Skip the blake3 re-read before deleting a source (cross-device
+    /// moves, --delete-duplicates); only sizes and mtimes are checked.
+    #[arg(long)]
+    pub no_verify: bool,
+
+    /// fsync every file and its folder before moving on: survives a power
+    /// cut, but is much slower (3-15x for photo-sized copies).
+    #[arg(long)]
+    pub durable: bool,
+
     /// Threads for metadata reading [default: number of CPUs].
     #[arg(short = 'j', long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=512))]
     pub jobs: Option<u16>,
@@ -163,6 +199,34 @@ pub struct Args {
     /// Append a timestamped log of every action and the summary to FILE.
     #[arg(long, value_name = "FILE")]
     pub log: Option<PathBuf>,
+
+    /// Write the run journal (for --undo) to FILE, which must not exist
+    /// [default: OUTPUT/.oxisort/journal/<time>-<pid>.jsonl].
+    #[arg(long, value_name = "FILE", conflicts_with = "no_journal")]
+    pub journal: Option<PathBuf>,
+
+    /// Don't write a run journal (the run can't be undone).
+    #[arg(long)]
+    pub no_journal: bool,
+}
+
+/// What the command line asks for.
+#[derive(Debug, Clone)]
+pub enum Command {
+    /// Sort INPUT into OUTPUT.
+    Sort(Box<Config>),
+    /// `--undo JOURNAL`.
+    Undo(UndoConfig),
+}
+
+impl Command {
+    /// Console settings shared by both flows (for the logger).
+    pub fn console(&self) -> (Verbosity, bool, Option<&Path>) {
+        match self {
+            Command::Sort(c) => (c.verbosity, c.progress, c.log_file.as_deref()),
+            Command::Undo(u) => (u.verbosity, u.progress, u.log_file.as_deref()),
+        }
+    }
 }
 
 /// `--file-type` values.
@@ -182,6 +246,69 @@ fn usage(msg: impl Into<String>) -> UsageError {
 }
 
 impl Args {
+    /// Validates the arguments into the command to run.
+    ///
+    /// # Errors
+    /// A [`UsageError`] describing the first invalid value.
+    pub fn into_command(self) -> Result<Command, UsageError> {
+        match self.undo.clone() {
+            Some(journal) => self.into_undo(&journal).map(Command::Undo),
+            None => self.into_config().map(|c| Command::Sort(Box::new(c))),
+        }
+    }
+
+    fn verbosity(&self) -> Verbosity {
+        match (self.quiet, self.verbose) {
+            (true, _) => Verbosity::Quiet,
+            (false, 0) => Verbosity::Normal,
+            (false, n) => Verbosity::Verbose(n.min(2)),
+        }
+    }
+
+    fn journal_target(&self) -> Result<JournalTarget, UsageError> {
+        if self.no_journal {
+            return Ok(JournalTarget::Disabled);
+        }
+        match &self.journal {
+            None => Ok(JournalTarget::Default),
+            Some(p) => {
+                let abs = absolute(p)?;
+                if fs::symlink_metadata(&abs).is_ok() {
+                    return Err(usage(format!(
+                        "--journal {} already exists (a journal is never overwritten)",
+                        p.display()
+                    )));
+                }
+                Ok(JournalTarget::File(abs))
+            }
+        }
+    }
+
+    fn into_undo(self, journal: &Path) -> Result<UndoConfig, UsageError> {
+        let abs = absolute(journal)?;
+        match fs::metadata(&abs) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => {
+                return Err(usage(format!(
+                    "--undo {} is not a journal file",
+                    journal.display()
+                )));
+            }
+            Err(e) => return Err(usage(format!("--undo {}: {e}", journal.display()))),
+        }
+        Ok(UndoConfig {
+            journal: abs,
+            dry_run: self.dry_run,
+            verbosity: self.verbosity(),
+            progress: self.progress,
+            log_file: self.log.as_deref().map(absolute).transpose()?,
+            journal_out: self.journal_target()?,
+            verify: !self.no_verify,
+            durable: self.durable,
+            argv: Vec::new(),
+        })
+    }
+
     /// Validates the arguments and resolves paths into a [`Config`].
     ///
     /// Reads the filesystem (input must exist; output's nearest existing
@@ -233,15 +360,17 @@ impl Args {
                 return Err(usage(format!("--from {f} is after --to {t}")));
             }
         }
-        let verbosity = match (self.quiet, self.verbose) {
-            (true, _) => Verbosity::Quiet,
-            (false, 0) => Verbosity::Normal,
-            (false, n) => Verbosity::Verbose(n.min(2)),
-        };
+        let verbosity = self.verbosity();
         let jobs = self.jobs.map_or_else(default_jobs, usize::from);
+        let journal = self.journal_target()?;
 
-        let input = canonical_input(&self.input)?;
-        let output = resolve_output(&self.output)?;
+        let (Some(raw_in), Some(raw_out)) = (&self.input, &self.output) else {
+            return Err(usage("INPUT and OUTPUT are required"));
+        };
+        let input = canonical_input(raw_in)?;
+        let output = resolve_output(raw_out)?;
+        check_journal_outside_input(&journal, &input)?;
+        check_not_same_folder(&input, &output, mode)?;
         if mode == Mode::HardLink {
             let in_dev = dev_of(&input)?;
             let out_dev = dev_of(&nearest_existing(&output))?;
@@ -259,6 +388,7 @@ impl Args {
         // the conflict with --skip-duplicates / --delete-duplicates.
         let dup_name = dup_dir_name(self.duplicates_dir.as_deref().unwrap_or(DEFAULT_DUP_DIR))?;
         check_dup_name_free(&dup_name, prefix.as_deref(), &no_date_dir)?;
+        check_reserved_free(prefix.as_deref(), &no_date_dir)?;
         let dup_dir = output.join(&dup_name);
         check_dup_dir(&dup_dir, &input)?;
 
@@ -290,11 +420,15 @@ impl Args {
                 dir: dup_dir,
             },
             rmdirs: self.rmdirs,
+            durable: self.durable,
+            verify: !self.no_verify,
             jobs,
             io_jobs: usize::from(self.io_jobs),
             verbosity,
             progress: self.progress,
             log_file,
+            journal,
+            argv: Vec::new(),
         })
     }
 }
@@ -352,7 +486,56 @@ fn dup_dir_name(raw: &str) -> Result<String, UsageError> {
             "--duplicates-dir: '{raw}' must be a single folder name (no '/', not '.' or '..')"
         )));
     }
+    if raw.eq_ignore_ascii_case(RESERVED_DIR) {
+        return Err(usage(format!(
+            "--duplicates-dir: '{raw}' is reserved for oxisort's own files"
+        )));
+    }
     Ok(raw.to_owned())
+}
+
+/// A `--journal FILE` inside INPUT would be sorted (or moved away) by the
+/// next run, losing the undo record, unless one of the folders between
+/// INPUT and it is one the scan never enters (`.oxisort`, by its exact
+/// name, or another skipped folder). The scan's own rule decides, so
+/// whatever it would pick up is refused (review m4, n1).
+fn check_journal_outside_input(journal: &JournalTarget, input: &Path) -> Result<(), UsageError> {
+    let JournalTarget::File(p) = journal else {
+        return Ok(());
+    };
+    let resolved = resolve_output(p)?;
+    let Ok(rel) = resolved.strip_prefix(input) else {
+        return Ok(());
+    };
+    let folders = rel.parent().into_iter().flat_map(Path::components);
+    if !folders
+        .into_iter()
+        .any(|c| crate::scan::is_skipped_dir(c.as_os_str()))
+    {
+        return Err(usage(format!(
+            "--journal {} is inside the input folder, where a later run would sort it \
+             (put it outside INPUT, or under a {RESERVED_DIR} folder)",
+            p.display()
+        )));
+    }
+    Ok(())
+}
+
+/// `OUTPUT/.oxisort` holds the run journals, so no file may be placed
+/// there: a `--prefix` or `--no-date-dir` starting with it is refused.
+/// Date folders from `--date-format` are checked at plan time.
+fn check_reserved_free(prefix: Option<&Path>, no_date_dir: &Path) -> Result<(), UsageError> {
+    for (flag, path) in [("--prefix", prefix), ("--no-date-dir", Some(no_date_dir))] {
+        let Some(path) = path else { continue };
+        let first = path.components().next().map(|c| c.as_os_str());
+        if first.is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(RESERVED_DIR)) {
+            return Err(usage(format!(
+                "{flag} {}: '{RESERVED_DIR}' is reserved for oxisort's own files",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The duplicates folder and the main tree must not overlap: a first
@@ -498,6 +681,36 @@ fn dev_of(path: &Path) -> Result<u64, UsageError> {
     fs::metadata(path)
         .map(|m| m.dev())
         .map_err(|e| usage(format!("{}: {e}", path.display())))
+}
+
+/// Copy, link and symlink modes add files to OUTPUT and keep the sources, so
+/// OUTPUT == INPUT would grow the input with a second, sorted copy of itself
+/// (release test F7). Folders are compared by `(dev, ino)`, so any spelling
+/// of the same folder (symlink, case, Unicode form, `.`/`..`, bind mount) is
+/// caught. `-m` organizes in place and stays allowed. A missing OUTPUT can't
+/// be INPUT.
+fn check_not_same_folder(input: &Path, output: &Path, mode: Mode) -> Result<(), UsageError> {
+    if mode == Mode::Move {
+        return Ok(());
+    }
+    let Ok(out_meta) = fs::metadata(output) else {
+        return Ok(());
+    };
+    let in_meta =
+        fs::metadata(input).map_err(|e| usage(format!("input {}: {e}", input.display())))?;
+    if (out_meta.dev(), out_meta.ino()) == (in_meta.dev(), in_meta.ino()) {
+        let verb = match mode {
+            Mode::HardLink => "link",
+            Mode::Symlink => "symlink",
+            _ => "copy",
+        };
+        return Err(usage(format!(
+            "output {} is the input folder: {verb} mode would add files to it \
+             (use -m to organize a folder in place)",
+            output.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Hard links can't cross volumes; reject that before touching anything.
@@ -711,6 +924,78 @@ mod tests {
             .unwrap()
             .into_config();
         assert!(out_is_file.unwrap_err().0.contains("not a folder"));
+    }
+
+    /// F7: OUTPUT == INPUT is refused for copy, link and symlink, by
+    /// identity, and allowed for move or a missing OUTPUT.
+    #[test]
+    fn same_folder_refused_except_for_move() {
+        let d = tempfile::tempdir().unwrap();
+        let input = fs::canonicalize(d.path()).unwrap().join("in");
+        fs::create_dir(&input).unwrap();
+        let alias = d.path().join("alias");
+        std::os::unix::fs::symlink(&input, &alias).unwrap();
+        for mode in [Mode::Copy, Mode::HardLink, Mode::Symlink] {
+            for out in [&input, &alias, &input.join(".")] {
+                let err = check_not_same_folder(&input, out, mode).unwrap_err();
+                assert!(err.0.contains("is the input folder"), "{mode:?} {out:?}");
+            }
+        }
+        assert!(check_not_same_folder(&input, &input, Mode::Move).is_ok());
+        assert!(check_not_same_folder(&input, &input.join("new"), Mode::Copy).is_ok());
+        let other = d.path().join("other");
+        fs::create_dir(&other).unwrap();
+        assert!(check_not_same_folder(&input, &other, Mode::Copy).is_ok());
+    }
+
+    /// `--undo JOURNAL` (investigation 3.1's matrix): only console, journal
+    /// and safety flags go with it; a folder named `undo` is still INPUT.
+    #[test]
+    fn undo_flag_matrix() {
+        use clap::error::ErrorKind::{ArgumentConflict, InvalidValue, MissingRequiredArgument};
+        let p = |v: &[&str]| parse_from(std::iter::once("oxisort").chain(v.iter().copied()));
+        let kind = |v: &[&str]| p(v).unwrap_err().kind();
+        assert!(p(&["in", "out"]).is_ok());
+        assert!(p(&["--undo", "j.jsonl"]).is_ok());
+        for ok in [
+            &["-n", "-q"][..],
+            &["-v", "--log", "l"],
+            &["--progress"],
+            &["--no-verify", "--durable"],
+            &["--journal", "u.jsonl"],
+            &["--no-journal"],
+        ] {
+            let mut v = vec!["--undo", "j"];
+            v.extend_from_slice(ok);
+            assert!(p(&v).is_ok(), "{v:?}");
+        }
+        for bad in [
+            &["--undo", "j", "in"][..],
+            &["--undo", "j", "in", "out"],
+            &["--undo", "j", "-m"],
+            &["--undo", "j", "-d", "YYYY"],
+            &["--undo", "j", "--io-jobs", "2"],
+            &["--undo", "j", "--delete-duplicates"],
+            &["--journal", "a", "--no-journal", "in", "out"],
+        ] {
+            assert_eq!(kind(bad), ArgumentConflict, "{bad:?}");
+        }
+        assert_eq!(kind(&["in"]), MissingRequiredArgument);
+        assert_eq!(kind(&[]), MissingRequiredArgument);
+        assert_eq!(kind(&["--undo"]), InvalidValue);
+        let a = p(&["undo", "out"]).unwrap();
+        assert_eq!(a.input.as_deref(), Some(Path::new("undo")));
+        assert!(a.undo.is_none());
+    }
+
+    #[test]
+    fn reserved_folder_names_are_refused() {
+        assert!(dup_dir_name(".oxisort").is_err());
+        assert!(dup_dir_name(".OXISORT").is_err());
+        let p = |s: &str| PathBuf::from(s);
+        assert!(check_reserved_free(Some(&p(".oxisort/x")), &p("unknown")).is_err());
+        assert!(check_reserved_free(None, &p(".Oxisort")).is_err());
+        assert!(check_reserved_free(Some(&p("x/.oxisort")), &p("unknown")).is_ok());
     }
 
     #[test]
